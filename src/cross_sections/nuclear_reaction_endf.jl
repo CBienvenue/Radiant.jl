@@ -598,8 +598,9 @@ end
 """
     interpolate_spectrum(spectrum::KalbachMannTable, E_in::Float64)
 
-Gives the outgoing-energy spectrum of a product at an arbitrary incident energy [eV], by
-interpolating between the two tabulated spectra that bracket it.
+Gives the outgoing-energy spectrum of a product, and its Kalbach precompound fraction, at an
+arbitrary incident energy [eV], by interpolating between the two tabulated spectra that
+bracket it.
 
 The interpolation is done on a unit base, as ENDF prescribes for LAW=1 continuum
 distributions: the outgoing-energy range of a spectrum grows with the incident energy — a
@@ -609,6 +610,12 @@ energy emit above its own kinematic limit. Each spectrum is therefore mapped ont
 x = (E_out − E_min)/(E_max − E_min) ∈ [0,1] with the density rescaled accordingly,
 the two are combined at constant x, and the result is mapped back onto the interpolated
 range. The transform preserves ∫f dE_out = 1 exactly.
+
+The precompound fraction is carried along at the same x. Being the share of the products
+emitted by the precompound mechanism, it is mixed in proportion to the products each
+spectrum contributes there, r = [(1−t) g_lo r_lo + t g_hi r_hi] / g, so that the
+interpolated distribution is the linear blend of the two tabulated ones, cosh and sinh parts
+alike; where neither spectrum emits anything it is blended linearly.
 
 The weight given to each bracketing spectrum follows the interpolation law of the TAB2
 record on the incident-energy axis: the lower spectrum is kept as it stands for a histogram
@@ -621,6 +628,8 @@ law, and the two are blended linearly, or logarithmically in energy, otherwise.
 # Output Argument(s)
 - `E_out::Vector{Float64}` : outgoing energy grid at `E_in` [eV].
 - `f::Vector{Float64}` : probability density on that grid [eV⁻¹], of unit integral.
+- `r::Vector{Float64}` : precompound fraction on that grid, zero where the evaluation gives
+  none.
 
 # Reference(s)
 - ENDF-6 Formats Manual, MF=6, LAW=1, interpolation between incident energies.
@@ -630,34 +639,38 @@ law, and the two are blended linearly, or logarithmically in energy, otherwise.
 function interpolate_spectrum(spectrum::KalbachMannTable, E_in::Float64)
     E_grid = spectrum.E_in
     n = length(E_grid)
-    n == 0 && return Float64[], Float64[]
+    n == 0 && return Float64[], Float64[], Float64[]
+
+    # Precompound fraction of a tabulated spectrum, zero when the record carries none.
+    r_of(k) = isempty(spectrum.r[k]) ? zeros(length(spectrum.E_out[k])) : spectrum.r[k]
 
     # Bracketing spectra. searchsortedlast gives the last tabulated energy at or below
     # E_in, so an incident energy falling exactly on a node uses that node's spectrum.
     k = clamp(searchsortedlast(E_grid, E_in), 1, n)
-    (k == n || E_in <= E_grid[1]) && return spectrum.E_out[k], spectrum.f[k]
+    (k == n || E_in <= E_grid[1]) && return spectrum.E_out[k], spectrum.f[k], r_of(k)
 
     E_lo, E_hi = spectrum.E_out[k],   spectrum.E_out[k+1]
     f_lo, f_hi = spectrum.f[k],       spectrum.f[k+1]
-    isempty(E_lo) && return E_hi, f_hi
-    isempty(E_hi) && return E_lo, f_lo
+    isempty(E_lo) && return E_hi, f_hi, r_of(k+1)
+    isempty(E_hi) && return E_lo, f_lo, r_of(k)
+    r_lo, r_hi = r_of(k), r_of(k+1)
 
     # Weight of the upper spectrum, from the law of the incident-energy axis.
     law = select_interpolation(spectrum.NBT_Ei, spectrum.INT_Ei, k)
-    law == 1 && return E_lo, f_lo
+    law == 1 && return E_lo, f_lo, r_lo
     t = if law == 3 || law == 5
         (log(E_in) - log(E_grid[k])) / (log(E_grid[k+1]) - log(E_grid[k]))
     else
         (E_in - E_grid[k]) / (E_grid[k+1] - E_grid[k])
     end
     t = clamp(t, 0.0, 1.0)
-    t == 0.0 && return E_lo, f_lo   # incident energy on a tabulated node
-    t == 1.0 && return E_hi, f_hi
+    t == 0.0 && return E_lo, f_lo, r_lo   # incident energy on a tabulated node
+    t == 1.0 && return E_hi, f_hi, r_hi
 
     # Unit-base transform of both spectra.
     span_lo = E_lo[end] - E_lo[1]
     span_hi = E_hi[end] - E_hi[1]
-    (span_lo <= 0.0 || span_hi <= 0.0) && return E_lo, f_lo
+    (span_lo <= 0.0 || span_hi <= 0.0) && return E_lo, f_lo, r_lo
     x_lo = (E_lo .- E_lo[1]) ./ span_lo
     x_hi = (E_hi .- E_hi[1]) ./ span_hi
     g_lo = f_lo .* span_lo
@@ -667,20 +680,25 @@ function interpolate_spectrum(spectrum::KalbachMannTable, E_in::Float64)
     x = sort!(unique!(vcat(x_lo, x_hi)))
     LEP = spectrum.LEP
     g = similar(x)
+    r = similar(x)
     for (j, xj) in enumerate(x)
-        g[j] = (1 - t) * eval_spectrum(x_lo, g_lo, xj, LEP) +
-                    t  * eval_spectrum(x_hi, g_hi, xj, LEP)
+        g_lo_j = (1 - t) * eval_spectrum(x_lo, g_lo, xj, LEP)
+        g_hi_j =      t  * eval_spectrum(x_hi, g_hi, xj, LEP)
+        r_lo_j = eval_spectrum(x_lo, r_lo, xj, LEP)
+        r_hi_j = eval_spectrum(x_hi, r_hi, xj, LEP)
+        g[j] = g_lo_j + g_hi_j
+        r[j] = g[j] > 0.0 ? (g_lo_j * r_lo_j + g_hi_j * r_hi_j) / g[j] :
+                            (1 - t) * r_lo_j + t * r_hi_j
     end
 
     # Back to the interpolated outgoing-energy range.
     E_min = (1 - t) * E_lo[1]   + t * E_hi[1]
     E_max = (1 - t) * E_lo[end] + t * E_hi[end]
     span  = E_max - E_min
-    span <= 0.0 && return E_lo, f_lo
+    span <= 0.0 && return E_lo, f_lo, r_lo
 
-    return E_min .+ x .* span, g ./ span
+    return E_min .+ x .* span, g ./ span, r
 end
-
 
 """
     _N_ANGULAR_NODES
@@ -797,7 +815,7 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
                interp_TAB1(E_in, channel.yield_E, channel.yield_y, Int[], Int[])
         y_ch <= 0.0 && continue
 
-        E_cm, f = interpolate_spectrum(channel.kalbach, E_in)
+        E_cm, f, r = interpolate_spectrum(channel.kalbach, E_in)
         length(E_cm) < 2 && continue
 
         (E_b_tbl, E_eq_tbl, _) = get_or_build_eq_cache!(
@@ -813,15 +831,11 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
         a_grid = zeros(length(E_cm))
         r_grid = zeros(length(E_cm))
         if is_angular
-            kb = channel.kalbach
-            k_in = clamp(searchsortedlast(kb.E_in, E_in), 1, length(kb.E_in))
-            has_r = !isempty(kb.r[k_in])
             kc = kalbach_slope_constants(Z_target, A_target, 1001, channel.ZAP)
             for j in eachindex(E_cm)
                 a_grid[j] = kalbach_slope(E_in / 1e6, E_cm[j] / 1e6, kc)
-                r_grid[j] = has_r ?
-                    eval_spectrum(kb.E_out[k_in], kb.r[k_in], E_cm[j], kb.LEP) : 0.0
             end
+            r_grid = r
         end
 
         for (n, mu_cm) in enumerate(u_mu)
