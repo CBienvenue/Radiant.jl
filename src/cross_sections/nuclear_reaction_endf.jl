@@ -703,11 +703,32 @@ end
 """
     _N_ANGULAR_NODES
 
-Number of Gauss-Legendre nodes used to integrate the emission angle in the centre of mass
-when the angular distribution is followed. Sixteen resolves the Kalbach shape to better
-than a per cent over the range of slopes the systematics gives.
+Number of Gauss-Legendre nodes used to integrate the emission cosine in the centre of mass,
+for `"isotropic_CM"` and `"true-angular"`. Measured against 512 nodes on C-12 and O-16 at
+30 and 100 MeV, 32 nodes keep every group within 0.2% of the largest one and the number of
+equivalent protons within 0.06%; 16 nodes left up to 1.2% and 0.4% on C-12 with 0.8 MeV
+groups.
 """
-const _N_ANGULAR_NODES = 16
+const _N_ANGULAR_NODES = 32
+
+"""
+    _N_PIECE_NODES
+
+Number of Gauss-Legendre nodes used inside each piece of a spectrum interval, between the
+centre-of-mass energies where it enters and leaves an outgoing group. Two already agree with
+eight to the last significant digit on the TENDL2023 spectra.
+"""
+const _N_PIECE_NODES = 2
+
+"""
+    _N_ISOTROPIC_LAB_NODES
+
+Numbers of Gauss-Legendre nodes of the `"isotropic_lab"` integration: over the
+centre-of-mass energy between the energies where the laboratory band crosses a group
+boundary, and over the laboratory energy for the equivalent-proton weight. Eight and two
+reproduce 512 cosine nodes to 0.002%; two over the centre-of-mass energy leave up to 0.45%.
+"""
+const _N_ISOTROPIC_LAB_NODES = (8, 2)
 
 """
     EquivalentProtonSpectrum
@@ -729,8 +750,6 @@ integration.
 - `E_shift::Float64` : recoil energy of the centre of mass [eV].
 - `a::Vector{Float64}` : Kalbach slope on the grid.
 - `r::Vector{Float64}` : Kalbach precompound fraction on the grid.
-- `is_lab_isotropic::Bool` : whether only the Legendre moment of order zero is filled, the
-  laboratory energies being kept but the laboratory angles discarded.
 """
 struct EquivalentProtonSpectrum
     E_cm       :: Vector{Float64}
@@ -745,7 +764,56 @@ struct EquivalentProtonSpectrum
     E_shift    :: Float64
     a          :: Vector{Float64}
     r          :: Vector{Float64}
-    is_lab_isotropic :: Bool
+end
+
+"""
+    production_channel_at(interaction::Nuclear_Reaction, channel, E_in::Float64,
+    Z::Vector{Int64}, ωz::Vector{Float64}, ρ::Float64, state_of_matter::String,
+    I_eff::Float64)
+
+Gives what every angular treatment needs from one production channel at one incident
+energy: the channel cross-section times the product yield, the outgoing spectrum and its
+precompound fraction interpolated there, and the range-matching table of the product in the
+material. Gives `nothing` for a neutral product, for a channel without a Kalbach-Mann
+distribution, and for one closed at that energy.
+
+# Input Argument(s)
+- `interaction::Nuclear_Reaction` : nuclear reaction structure, holding the range cache.
+- `channel` : production channel.
+- `E_in::Float64` : incident energy [eV].
+- `Z::Vector{Int64}` : atomic numbers of the elements composing the material.
+- `ωz::Vector{Float64}` : weight fraction of each element.
+- `ρ::Float64` : material density [g/cm³].
+- `state_of_matter::String` : material state.
+- `I_eff::Float64` : effective mean excitation energy [mₑc²]; NaN to use the tables.
+
+# Output Argument(s)
+- `c::Union{Nothing,NamedTuple}` : `(σy, E_cm, f, r, LEP, E_b_tbl, E_eq_tbl)`, with `σy`
+  in cm², the spectrum on a grid in eV, and the range-matching table in mₑc².
+"""
+function production_channel_at(interaction::Nuclear_Reaction, channel, E_in::Float64,
+        Z::Vector{Int64}, ωz::Vector{Float64}, ρ::Float64, state_of_matter::String,
+        I_eff::Float64)
+
+    # Only the charged products are transported; the neutrons and the photons are handled
+    # apart, by neutral_energy_release.
+    channel.ZAP ∈ _CHARGED_ZAPS || return nothing
+    channel.kalbach === nothing && return nothing
+
+    σ_ch = interp_TAB1(E_in, channel.E_xs, channel.S_xs, channel.NBT_xs, channel.INT_xs)
+    σ_ch <= 0.0 && return nothing
+    y_ch = isempty(channel.yield_E) ? 1.0 :
+           interp_TAB1(E_in, channel.yield_E, channel.yield_y, Int[], Int[])
+    y_ch <= 0.0 && return nothing
+
+    E_cm, f, r = interpolate_spectrum(channel.kalbach, E_in)
+    length(E_cm) < 2 && return nothing
+
+    (E_b_tbl, E_eq_tbl, _) = get_or_build_eq_cache!(
+        interaction, channel.ZAP, Z, ωz, ρ, state_of_matter, I_eff)
+
+    return (σy=σ_ch * BARN_TO_CM2 * y_ch, E_cm=E_cm, f=f, r=r, LEP=channel.kalbach.LEP,
+            E_b_tbl=E_b_tbl, E_eq_tbl=E_eq_tbl)
 end
 
 """
@@ -763,8 +831,9 @@ angles that node reaches in the laboratory. The laboratory energy does not grow
 monotonically with the centre-of-mass one at backward angles, so the grid of such a node is
 split at the turning energy, which leaves each of its intervals monotone and so integrable
 by the same rule as the rest. `"true-angular"` weighs the nodes by the Kalbach-Mann
-distribution; `"isotropic_CM"` and `"isotropic_lab"` weigh them evenly, the emission being
-isotropic in the centre of mass, the latter then keeping the laboratory energies only.
+distribution and any other choice evenly, the emission being isotropic in the centre of
+mass. `"isotropic_lab"` does not go through here: `isotropic_lab_feed!` integrates the
+cosine exactly.
 
 # Input Argument(s)
 - `interaction::Nuclear_Reaction` : nuclear reaction structure, holding the range cache.
@@ -791,30 +860,15 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
 
     eV_per_mc2 = M_E_C2_MEV * 1e6
     spectra = EquivalentProtonSpectrum[]
-    mode = interaction.get_angular_distribution()
-    is_kalbach = mode == "true-angular"        # nodes weighed by Kalbach-Mann, else evenly
-    is_lab_isotropic = mode == "isotropic_lab" # laboratory angles discarded
+    is_kalbach = interaction.get_angular_distribution() == "true-angular"
 
     # Emission cosines in the centre of mass
     u_mu, w_mu = quadrature(_N_ANGULAR_NODES, "gauss-legendre")
 
     for channel in channels
-        # Only the charged products are transported; the neutrons and the photons are
-        # handled apart, by neutral_energy_release.
-        channel.ZAP ∈ _CHARGED_ZAPS || continue
-        channel.kalbach === nothing && continue
-
-        σ_ch = interp_TAB1(E_in, channel.E_xs, channel.S_xs, channel.NBT_xs, channel.INT_xs)
-        σ_ch <= 0.0 && continue
-        y_ch = isempty(channel.yield_E) ? 1.0 :
-               interp_TAB1(E_in, channel.yield_E, channel.yield_y, Int[], Int[])
-        y_ch <= 0.0 && continue
-
-        E_cm, f, r = interpolate_spectrum(channel.kalbach, E_in)
-        length(E_cm) < 2 && continue
-
-        (E_b_tbl, E_eq_tbl, _) = get_or_build_eq_cache!(
-            interaction, channel.ZAP, Z, ωz, ρ, state_of_matter, I_eff)
+        c = production_channel_at(interaction, channel, E_in, Z, ωz, ρ, state_of_matter, I_eff)
+        isnothing(c) && continue
+        E_cm, f, r = c.E_cm, c.f, c.r
 
         # Energy the motion of the centre of mass gives the product
         A_b = haskey(_KALBACH_PARTICLES, channel.ZAP) ? _KALBACH_PARTICLES[channel.ZAP].A : 1
@@ -841,7 +895,7 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
             if E_cm[1] < E_turn < E_cm[end]
                 k = searchsortedlast(E_cm, E_turn)
                 E_node = vcat(E_cm[1:k], E_turn, E_cm[k+1:end])
-                f_node = vcat(f[1:k], eval_spectrum(E_cm, f, E_turn, channel.kalbach.LEP),
+                f_node = vcat(f[1:k], eval_spectrum(E_cm, f, E_turn, c.LEP),
                               f[k+1:end])
                 a_node = vcat(a_grid[1:k], eval_spectrum(E_cm, a_grid, E_turn, 2),
                               a_grid[k+1:end])
@@ -854,12 +908,11 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
             E_eq = Vector{Float64}(undef, length(E_node))
             for j in eachindex(E_node)
                 E_lab = first(cm_to_lab(E_node[j], mu_cm, E_shift))
-                E_eq[j] = interp_linear(E_b_tbl, E_eq_tbl, E_lab / eV_per_mc2)
+                E_eq[j] = interp_linear(c.E_b_tbl, c.E_eq_tbl, E_lab / eV_per_mc2)
             end
 
-            push!(spectra, EquivalentProtonSpectrum(E_node, f_node, channel.kalbach.LEP,
-                            E_eq, σ_ch * BARN_TO_CM2 * y_ch, E_b_tbl, E_eq_tbl,
-                            mu_cm, w_mu[n], E_shift, a_node, r_node, is_lab_isotropic))
+            push!(spectra, EquivalentProtonSpectrum(E_node, f_node, c.LEP, E_eq, c.σy,
+                            c.E_b_tbl, c.E_eq_tbl, mu_cm, w_mu[n], E_shift, a_node, r_node))
         end
     end
 
@@ -907,15 +960,14 @@ image overlaps, found by bisection on the group boundaries, rather than every in
 tested against every group. Only the part of an interval that falls inside a group is taken,
 and it is integrated between the centre-of-mass energies bounding that part, so that a group
 narrower than the tabulation still receives its share and one wider than it receives the
-whole. The
-spectrum being linear over an interval, the number of products follows the trapezoidal rule
-and the energy they carry the closed form of the quadratic integrand, corrected for the
-recoil of the centre of mass; for a histogram spectrum both reduce to exact rectangle rules.
+whole.
 
-Each contribution is weighed by the angular density at its emission cosine in the centre
-of mass, Kalbach-Mann or flat, and by the Legendre polynomials of the laboratory cosine
-that cosine reaches; when the laboratory angles are discarded, the moment of order zero is
-filled alone.
+Each piece is integrated by Gauss-Legendre in the centre-of-mass energy, every quantity
+being taken at the same node: the spectrum, linear or constant over the interval as its law
+says, the laboratory energy and cosine, the equivalent-proton weight E_lab/E_eq, and the
+angular density at the emission cosine of the spectrum, Kalbach-Mann or flat. Each node
+contributes to the Legendre moments through the polynomials of its laboratory cosine, and
+to the energy through its laboratory energy.
 
 # Input Argument(s)
 - `𝓕::Array{Float64,2}` : feed function to add to [cm²], size (Ng+1, L+1).
@@ -941,6 +993,7 @@ function integrate_equivalent_proton_groups!(𝓕::Array{Float64,2}, 𝓕ₑ::Ve
 
     eV_per_mc2 = M_E_C2_MEV * 1e6
     Pl = zeros(L+1)
+    u_q, w_q = quadrature(_N_PIECE_NODES, "gauss-legendre")
 
     for s in spectra
         n = length(s.E_eq)
@@ -992,44 +1045,166 @@ function integrate_equivalent_proton_groups!(𝓕::Array{Float64,2}, 𝓕ₑ::Ve
                 lo = isnothing(Ea) ? (s.E_eq[j] <= s.E_eq[j+1] ? E_cm_lo : E_cm_hi) : Ea
                 hi = isnothing(Eb) ? (s.E_eq[j] <= s.E_eq[j+1] ? E_cm_hi : E_cm_lo) : Eb
                 E_cm_a, E_cm_b = minmax(lo, hi)
-                ΔE = E_cm_b - E_cm_a
-                ΔE <= 0.0 && continue
+                half = (E_cm_b - E_cm_a) / 2
+                half <= 0.0 && continue
+                mid  = (E_cm_b + E_cm_a) / 2
 
-                u_a = (E_cm_a - E_cm_lo) / (E_cm_hi - E_cm_lo)
-                u_b = (E_cm_b - E_cm_lo) / (E_cm_hi - E_cm_lo)
-                f_a = f_lo + u_a * (f_up - f_lo)
-                f_b = f_lo + u_b * (f_up - f_lo)
-                df = f_b - f_a
+                for q in eachindex(u_q)
+                    E_cm = mid + half * u_q[q]
 
-                mass   = 0.5 * (f_a + f_b) * ΔE
-                mass_E = ΔE * (f_a * E_cm_a + (f_a * ΔE + df * E_cm_a) / 2 +
-                               df * ΔE / 3) / eV_per_mc2
+                    # Spectrum, slope and precompound fraction, linear over the interval
+                    u = (E_cm - E_cm_lo) / (E_cm_hi - E_cm_lo)
+                    f_q = f_lo + u * (f_up - f_lo)
+                    g = kalbach_angular_density(s.mu_cm, s.a[j] + u * (s.a[j+1] - s.a[j]),
+                                                s.r[j] + u * (s.r[j+1] - s.r[j])) * s.w_mu
 
-                E_cm_mid = 0.5 * (E_cm_a + E_cm_b)
-                E_eq_mid = 0.5 * (a + b)
+                    # Laboratory energy and cosine, and the equivalent-proton weight there
+                    E_lab, mu_lab = cm_to_lab(E_cm, s.mu_cm, s.E_shift)
+                    E_lab /= eV_per_mc2
+                    E_eq = interp_linear(s.E_b_tbl, s.E_eq_tbl, E_lab)
+                    E_eq <= 0.0 && continue
+                    w = E_lab / E_eq
 
-                # The energy the products carry is their laboratory one: the centre-of-mass
-                # part is integrated exactly, the recoil taken at the middle of the piece.
-                mass_E += mass * (s.E_shift +
-                          2 * sqrt(max(s.E_shift * E_cm_mid, 0.0)) * s.mu_cm) / eV_per_mc2
-                E_lab_mid, mu_lab = cm_to_lab(E_cm_mid, s.mu_cm, s.E_shift)
-                w = (E_lab_mid / eV_per_mc2) / E_eq_mid
-
-                # Slope and precompound fraction are linear over the interval.
-                u_mid = 0.5 * (u_a + u_b)
-                a_mid = s.a[j] + u_mid * (s.a[j+1] - s.a[j])
-                r_mid = s.r[j] + u_mid * (s.r[j+1] - s.r[j])
-                g = kalbach_angular_density(s.mu_cm, a_mid, r_mid) * s.w_mu
-
-                if s.is_lab_isotropic
-                    𝓕[gf,1] += scale * s.σy * mass * w * g
-                else
+                    W = scale * s.σy * w_q[q] * half * f_q * g
                     legendre_polynomials_up_to_L!(Pl, L, mu_lab)
                     for l in 0:L
-                        𝓕[gf,l+1] += scale * s.σy * mass * w * g * Pl[l+1]
+                        𝓕[gf,l+1] += W * w * Pl[l+1]
+                    end
+                    𝓕ₑ[gf] += W * E_lab
+                end
+            end
+        end
+    end
+
+    return nothing
+end
+
+"""
+    isotropic_lab_feed!(𝓕::Array{Float64,2}, 𝓕ₑ::Vector{Float64},
+    interaction::Nuclear_Reaction, channels, E_in::Float64, A_target::Int,
+    Z::Vector{Int64}, ωz::Vector{Float64}, ρ::Float64, state_of_matter::String,
+    I_eff::Float64, Eout::Vector{Float64}, Ng::Int64, scale::Float64)
+
+Integrates the equivalent-proton production of every outgoing energy group for the
+`"isotropic_lab"` angular distribution, an emission isotropic in the centre of mass whose
+laboratory angles are discarded, and adds it, multiplied by `scale`, to the moment of order
+zero of the feed functions.
+
+No quadrature over the emission cosine is needed. The laboratory energy being linear in the
+cosine, E_lab = E′ + E_s + 2√(E′E_s)μ, an emission isotropic in the centre of mass spreads a
+product of centre-of-mass energy E′ evenly over the band [(√E′ − √E_s)², (√E′ + √E_s)²], of
+width 4√(E′E_s). The share of it falling in a group is the overlap of that band with the
+laboratory energies of the group, divided by the width; the laboratory energy it carries
+there follows in closed form, and the number of equivalent protons by Gauss-Legendre over
+the overlap, the weight E_lab/E_eq varying across it.
+
+The share is smooth in E′ except where an edge of the band crosses a group boundary E_B,
+at E′ = (√E_B ± √E_s)². Each spectrum interval is split there and integrated by
+Gauss-Legendre in E′ between the splits, the spectrum being linear or constant over the
+interval as its law says.
+
+# Input Argument(s)
+- `𝓕::Array{Float64,2}` : feed function to add to [cm²], size (Ng+1, L+1).
+- `𝓕ₑ::Vector{Float64}` : energy-weighted feed function to add to [cm² × mₑc²].
+- `interaction::Nuclear_Reaction` : nuclear reaction structure, holding the range cache.
+- `channels` : production channels of the isotope.
+- `E_in::Float64` : incident energy [eV].
+- `A_target::Int` : mass number of the target isotope.
+- `Z::Vector{Int64}` : atomic numbers of the elements composing the material.
+- `ωz::Vector{Float64}` : weight fraction of each element.
+- `ρ::Float64` : material density [g/cm³].
+- `state_of_matter::String` : material state.
+- `I_eff::Float64` : effective mean excitation energy [mₑc²]; NaN to use the tables.
+- `Eout::Vector{Float64}` : outgoing energy group boundaries [mₑc²], decreasing.
+- `Ng::Int64` : number of outgoing energy groups.
+- `scale::Float64` : factor applied to every contribution, the atomic fraction of the
+  isotope in the material.
+
+# Output Argument(s)
+N/A
+
+# Reference(s)
+- Salvat & Quesada (2020), NIMB 475, 49–62, §4.2 equivalent-proton method.
+"""
+function isotropic_lab_feed!(𝓕::Array{Float64,2}, 𝓕ₑ::Vector{Float64},
+        interaction::Nuclear_Reaction, channels, E_in::Float64, A_target::Int,
+        Z::Vector{Int64}, ωz::Vector{Float64}, ρ::Float64, state_of_matter::String,
+        I_eff::Float64, Eout::Vector{Float64}, Ng::Int64, scale::Float64)
+
+    eV_per_mc2 = M_E_C2_MEV * 1e6
+    u_E, w_E = quadrature(_N_ISOTROPIC_LAB_NODES[1], "gauss-legendre")   # over E′
+    u_L, w_L = quadrature(_N_ISOTROPIC_LAB_NODES[2], "gauss-legendre")   # over E_lab
+    E_split = Float64[]
+
+    for channel in channels
+        c = production_channel_at(interaction, channel, E_in, Z, ωz, ρ, state_of_matter, I_eff)
+        isnothing(c) && continue
+
+        # Energy the motion of the centre of mass gives the product
+        A_b = haskey(_KALBACH_PARTICLES, channel.ZAP) ? _KALBACH_PARTICLES[channel.ZAP].A : 1
+        E_shift = cm_recoil_energy(E_in, 1, A_target, A_b)
+        sqrt_Es = sqrt(E_shift)
+
+        # Laboratory energies of the group boundaries for this product [eV], decreasing
+        E_lab_bounds = [interp_linear(c.E_eq_tbl, c.E_b_tbl, E) * eV_per_mc2 for E in Eout]
+
+        for j in 1:length(c.E_cm)-1
+            E_cm_lo, E_cm_hi = c.E_cm[j], c.E_cm[j+1]
+            E_cm_hi <= E_cm_lo && continue
+            f_lo = c.f[j]
+            f_up = c.LEP == 1 ? f_lo : c.f[j+1]
+            (f_lo <= 0.0 && f_up <= 0.0) && continue
+
+            # Laboratory energies the interval reaches; the lower edge of the band falls to
+            # zero where E′ = E_s.
+            E_lab_min = E_cm_lo <= E_shift <= E_cm_hi ? 0.0 :
+                        min((sqrt(E_cm_lo) - sqrt_Es)^2, (sqrt(E_cm_hi) - sqrt_Es)^2)
+            E_lab_max = (sqrt(E_cm_hi) + sqrt_Es)^2
+            gf_first = max(searchsortedfirst(E_lab_bounds, E_lab_max; rev=true) - 1, 1)
+            gf_last  = min(searchsortedfirst(E_lab_bounds, E_lab_min; rev=true), Ng)
+
+            for gf in gf_first:gf_last
+                E_lab_A, E_lab_B = E_lab_bounds[gf+1], E_lab_bounds[gf]
+                (E_lab_B <= E_lab_A || E_lab_B <= E_lab_min || E_lab_A >= E_lab_max) && continue
+
+                # Centre-of-mass energies where an edge of the band crosses a boundary
+                empty!(E_split)
+                push!(E_split, E_cm_lo, E_cm_hi)
+                for E_B in (E_lab_A, E_lab_B), x in (abs(sqrt(E_B) - sqrt_Es), sqrt(E_B) + sqrt_Es)
+                    E_cm_lo < x^2 < E_cm_hi && push!(E_split, x^2)
+                end
+                sort!(E_split)
+
+                for k in 1:length(E_split)-1
+                    half = (E_split[k+1] - E_split[k]) / 2
+                    half <= 0.0 && continue
+                    mid  = (E_split[k+1] + E_split[k]) / 2
+                    for q in eachindex(u_E)
+                        E_cm = mid + half * u_E[q]
+                        u = (E_cm - E_cm_lo) / (E_cm_hi - E_cm_lo)
+                        f_q = f_lo + u * (f_up - f_lo)
+
+                        # Overlap of the laboratory band with the group
+                        E_minus = (sqrt(E_cm) - sqrt_Es)^2
+                        E_plus  = (sqrt(E_cm) + sqrt_Es)^2
+                        width = E_plus - E_minus
+                        width <= 0.0 && continue
+                        lo = max(E_lab_A, E_minus)
+                        hi = min(E_lab_B, E_plus)
+                        hi <= lo && continue
+
+                        # Equivalent protons over the overlap, and the energy they carry
+                        h, m = (hi - lo) / 2, (hi + lo) / 2
+                        n_eq = 0.0
+                        for i in eachindex(u_L)
+                            E_lab = (m + h * u_L[i]) / eV_per_mc2
+                            n_eq += w_L[i] * h * E_lab / interp_linear(c.E_b_tbl, c.E_eq_tbl, E_lab)
+                        end
+                        W = scale * c.σy * w_E[q] * half * f_q / width
+                        𝓕[gf,1] += W * n_eq
+                        𝓕ₑ[gf]  += W * (hi^2 - lo^2) / 2 / eV_per_mc2
                     end
                 end
-                𝓕ₑ[gf] += scale * s.σy * mass_E * g
             end
         end
     end

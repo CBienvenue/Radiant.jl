@@ -573,7 +573,8 @@ Set how the equivalent protons are emitted.
   where a centre-of-mass energy E spreads evenly between (√E − √E_s)² and (√E + √E_s)²,
   E_s being the energy the motion of the centre of mass gives the product; the mean grows
   by E_s. The laboratory angles are then discarded and only the Legendre moment of order
-  zero is filled. The default, and a first approximation only.
+  zero is filled. That spread is integrated exactly, without a quadrature over the
+  cosine. The default, and a first approximation only.
 - `"isotropic_CM"` : as `"isotropic_lab"`, but the laboratory angles are kept, so the
   emission comes out peaked forward by the motion of the centre of mass and every Legendre
   moment is filled. It differs from `"true-angular"` only in the flat angular density.

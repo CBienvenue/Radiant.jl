@@ -311,7 +311,15 @@ for i in range(1,Nz)
             𝓕ₑ[1] += neutral_energy_release(channels, E_in) * atz[i] * atai
         end
 
-        # Outgoing spectra of this isotope, carried onto the equivalent-proton scale
+        # An emission isotropic in the laboratory is integrated exactly in the cosine
+        if interaction.get_angular_distribution() == "isotropic_lab"
+            isotropic_lab_feed!(𝓕, 𝓕ₑ, interaction, channels, E_in, Ai, Z, ωz, ρ,
+                                state_of_matter, I_eff, Eout, Ng, atz[i] * atai)
+            continue
+        end
+
+        # Outgoing spectra of this isotope, node by node over the emission cosine, carried
+        # onto the equivalent-proton scale
         spectra = equivalent_proton_spectra(interaction, channels, E_in, Z[i], Ai,
                                             Z, ωz, ρ, state_of_matter, I_eff)
         isempty(spectra) && continue
