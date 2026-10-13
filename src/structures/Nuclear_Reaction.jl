@@ -155,6 +155,7 @@ mutable struct Nuclear_Reaction <: Interaction
     angular_distribution::String
     production_db::Dict{Type,Dict{Tuple{Int,Int},Vector{IsotopeProductionChannelDB}}}
     production_eq_cache::Dict{UInt64,Tuple{Vector{Float64},Vector{Float64},Vector{Float64}}}
+    production_range_cache::Dict{UInt64,Tuple{Vector{Float64},Vector{Float64}}}
 
     # Constructor(s)
     function Nuclear_Reaction()
@@ -178,6 +179,7 @@ mutable struct Nuclear_Reaction <: Interaction
         this.set_angular_distribution("isotropic")
         this.production_db = Dict{Type,Dict{Tuple{Int,Int},Vector{IsotopeProductionChannelDB}}}()
         this.production_eq_cache = Dict{UInt64,Tuple{Vector{Float64},Vector{Float64},Vector{Float64}}}()
+        this.production_range_cache = Dict{UInt64,Tuple{Vector{Float64},Vector{Float64}}}()
         return this
     end
 end

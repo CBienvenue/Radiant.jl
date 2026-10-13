@@ -50,9 +50,27 @@ Calculate the Legendre polynomials up to order L.
 
 """
 function legendre_polynomials_up_to_L(L::Int64,x::Float64)
+    return legendre_polynomials_up_to_L!(zeros(L+1),L,x)
+end
+
+"""
+    legendre_polynomials_up_to_L!(Pl::Vector{Float64},L::Int64,x::Float64)
+
+Calculate the Legendre polynomials up to order L in place, for loops that would otherwise
+allocate a new vector at every evaluation.
+
+# Input Argument(s)
+- `Pl::Vector{Float64}`: storage of length at least L+1, overwritten.
+- `L::Int64`: maximum Legendre order.
+- `x::Float64`: direction cosine.
+
+# Output Argument(s)
+- `Pl::Vector{Float64}`: Legendre polynomials up to L, evaluated at μ and ϕ.
+
+"""
+function legendre_polynomials_up_to_L!(Pl::Vector{Float64},L::Int64,x::Float64)
     if L < 0 error("Legendre order is greater or equal to zero.") end
     if ~(-1 ≤ x ≤ 1) error("Invalid x value (should be between -1 and 1).") end
-    Pl = zeros(L+1)
 
     # Endpoint cases
     if x == 1

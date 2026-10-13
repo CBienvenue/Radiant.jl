@@ -457,7 +457,8 @@ end
 
 Returns the equivalent-proton lookup table `(E_b_grid, E_eq_grid, weight_grid)` [all in
 mₑc²] for the given product ZAP in the specified material, building and caching it on
-first call.
+first call. The proton CSDA range table it is derived from is cached apart, per material,
+since every product of the material shares it.
 
 The range-scaling relation used is the standard Bethe-based formula:
     R_product(E_b) = (M_b/M_p / Z_b²) × R_proton(E_b × M_p/M_b)
@@ -468,9 +469,10 @@ function get_or_build_eq_cache!(interaction, ZAP::Int,
         Z::Vector{Int64}, ωz::Vector{Float64}, ρ::Float64,
         state_of_matter::String, I_eff::Float64)
 
-    cache_key = hash((ZAP, Z, round.(ωz, digits=6),
-                      round(ρ, digits=4),
-                      isnan(I_eff) ? 0.0 : round(I_eff, digits=4)))
+    material_key = hash((Z, round.(ωz, digits=6),
+                         round(ρ, digits=4),
+                         isnan(I_eff) ? 0.0 : round(I_eff, digits=4)))
+    cache_key = hash((ZAP, material_key))
 
     haskey(interaction.production_eq_cache, cache_key) &&
         return interaction.production_eq_cache[cache_key]
@@ -479,12 +481,14 @@ function get_or_build_eq_cache!(interaction, ZAP::Int,
     M_p_MeV = 938.272
     proton  = Proton()
 
-    # ---- Proton CSDA range table ----
-    E_min_mc2 = 1e-4 / mₑc²      # 100 eV
-    E_max_mc2 = 350.0 / mₑc²     # 350 MeV (covers all product energies)
-    N_range   = 300
-    E_p_grid, R_p_grid = _build_proton_range_table(
-        E_min_mc2, E_max_mc2, N_range, Z, ωz, ρ, state_of_matter, I_eff, proton)
+    # ---- Proton CSDA range table, shared by every product in the material ----
+    E_p_grid, R_p_grid = get!(interaction.production_range_cache, material_key) do
+        E_min_mc2 = 1e-4 / mₑc²      # 100 eV
+        E_max_mc2 = 350.0 / mₑc²     # 350 MeV (covers all product energies)
+        N_range   = 300
+        _build_proton_range_table(
+            E_min_mc2, E_max_mc2, N_range, Z, ωz, ρ, state_of_matter, I_eff, proton)
+    end
 
     # ---- Equivalent-proton table for this ZAP ----
     N_b       = 200
@@ -688,6 +692,44 @@ than a per cent over the range of slopes the systematics gives.
 const _N_ANGULAR_NODES = 16
 
 """
+    EquivalentProtonSpectrum
+
+Outgoing spectrum of one production channel at one incident energy, and at one emission
+cosine when the angular distribution is followed, prepared by `equivalent_proton_spectra`
+for the group integration.
+
+# Field(s)
+- `E_cm::Vector{Float64}` : outgoing energy grid in the centre of mass [eV].
+- `f::Vector{Float64}` : probability density on that grid [eV⁻¹].
+- `LEP::Int` : ENDF interpolation law of the outgoing energy.
+- `E_eq::Vector{Float64}` : equivalent-proton energy of each grid point [mₑc²].
+- `σy::Float64` : channel cross-section times product yield [cm²].
+- `E_b_tbl::Vector{Float64}` : product energy grid of the range-matching table [mₑc²].
+- `E_eq_tbl::Vector{Float64}` : equivalent-proton energy on that grid [mₑc²].
+- `mu_cm::Float64` : emission cosine in the centre of mass.
+- `w_mu::Float64` : quadrature weight of that cosine.
+- `E_shift::Float64` : recoil energy of the centre of mass [eV].
+- `a::Vector{Float64}` : Kalbach slope on the grid.
+- `r::Vector{Float64}` : Kalbach precompound fraction on the grid.
+- `is_angular::Bool` : whether the angular distribution is followed.
+"""
+struct EquivalentProtonSpectrum
+    E_cm       :: Vector{Float64}
+    f          :: Vector{Float64}
+    LEP        :: Int
+    E_eq       :: Vector{Float64}
+    σy         :: Float64
+    E_b_tbl    :: Vector{Float64}
+    E_eq_tbl   :: Vector{Float64}
+    mu_cm      :: Float64
+    w_mu       :: Float64
+    E_shift    :: Float64
+    a          :: Vector{Float64}
+    r          :: Vector{Float64}
+    is_angular :: Bool
+end
+
+"""
     equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in::Float64,
     Z_target::Int, A_target::Int, Z::Vector{Int64}, ωz::Vector{Float64}, ρ::Float64,
     state_of_matter::String, I_eff::Float64)
@@ -720,7 +762,8 @@ integrable by the same rule as the rest.
 - `I_eff::Float64` : effective mean excitation energy [mₑc²]; NaN to use the tables.
 
 # Output Argument(s)
-- `spectra::Vector{NamedTuple}` : one entry per channel, or per channel and angular node.
+- `spectra::Vector{EquivalentProtonSpectrum}` : one entry per channel, or per channel and
+  angular node.
 
 # Reference(s)
 - Salvat & Quesada (2020), NIMB 475, 49–62, §4.2 equivalent-proton method.
@@ -731,7 +774,7 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
         state_of_matter::String, I_eff::Float64)
 
     eV_per_mc2 = M_E_C2_MEV * 1e6
-    spectra = NamedTuple[]
+    spectra = EquivalentProtonSpectrum[]
     is_angular = interaction.get_angular_distribution() == "true-angular"
 
     # Emission cosines. An isotropic emission needs none: a single entry stands for the
@@ -773,9 +816,9 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
             kb = channel.kalbach
             k_in = clamp(searchsortedlast(kb.E_in, E_in), 1, length(kb.E_in))
             has_r = !isempty(kb.r[k_in])
+            kc = kalbach_slope_constants(Z_target, A_target, 1001, channel.ZAP)
             for j in eachindex(E_cm)
-                a_grid[j] = kalbach_slope(E_in / 1e6, E_cm[j] / 1e6,
-                                          Z_target, A_target, 1001, channel.ZAP)
+                a_grid[j] = kalbach_slope(E_in / 1e6, E_cm[j] / 1e6, kc)
                 r_grid[j] = has_r ?
                     eval_spectrum(kb.E_out[k_in], kb.r[k_in], E_cm[j], kb.LEP) : 0.0
             end
@@ -808,11 +851,9 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
                 E_eq[j] = interp_linear(E_b_tbl, E_eq_tbl, E_lab / eV_per_mc2)
             end
 
-            push!(spectra, (E_cm=E_node, f=f_node, LEP=channel.kalbach.LEP, E_eq=E_eq,
-                            σy=σ_ch * BARN_TO_CM2 * y_ch,
-                            E_b_tbl=E_b_tbl, E_eq_tbl=E_eq_tbl,
-                            mu_cm=mu_cm, w_mu=w_mu[n], E_shift=E_shift,
-                            a=a_node, r=r_node, is_angular=is_angular))
+            push!(spectra, EquivalentProtonSpectrum(E_node, f_node, channel.kalbach.LEP,
+                            E_eq, σ_ch * BARN_TO_CM2 * y_ch, E_b_tbl, E_eq_tbl,
+                            mu_cm, w_mu[n], E_shift, a_node, r_node, is_angular))
         end
     end
 
@@ -820,15 +861,47 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
 end
 
 """
-    integrate_equivalent_proton_group(spectra, Ef⁺::Float64, Ef⁻::Float64, L::Int64)
+    walk_decreasing_boundaries(Eout::Vector{Float64}, x::Float64, k::Int)
 
-Integrates the equivalent-proton production of one outgoing energy group, that is over
-`Ef⁺ ≤ E_eq ≤ Ef⁻` [mₑc²], over the prepared spectra of an isotope, and resolves it into
-Legendre moments up to order `L`.
+Gives the index of the first entry of the decreasing boundaries `Eout` at or below `x`,
+`length(Eout)+1` when there is none, as `searchsortedfirst(Eout, x; rev=true)` does, but
+walking from a nearby index `k` instead of bisecting. Along a spectrum consecutive nodes
+fall in the same group or in neighbouring ones, so the walk takes a step or two.
 
-Only the part of a spectrum interval that falls inside the group is taken, and it is
-integrated between the centre-of-mass energies bounding that part, so that a group narrower
-than the tabulation still receives its share and one wider than it receives the whole. The
+# Input Argument(s)
+- `Eout::Vector{Float64}` : group boundaries, decreasing.
+- `x::Float64` : energy to locate.
+- `k::Int` : starting index, between 1 and `length(Eout)+1`.
+
+# Output Argument(s)
+- `k::Int` : index of the first boundary at or below `x`.
+"""
+function walk_decreasing_boundaries(Eout::Vector{Float64}, x::Float64, k::Int)
+    N = length(Eout)
+    while k > 1 && Eout[k-1] <= x
+        k -= 1
+    end
+    while k <= N && Eout[k] > x
+        k += 1
+    end
+    return k
+end
+
+"""
+    integrate_equivalent_proton_groups!(𝓕::Array{Float64,2}, 𝓕ₑ::Vector{Float64},
+    spectra::Vector{EquivalentProtonSpectrum}, Eout::Vector{Float64}, Ng::Int64,
+    L::Int64, scale::Float64)
+
+Integrates the equivalent-proton production of every outgoing energy group over the
+prepared spectra of an isotope, resolves it into Legendre moments up to order `L`, and adds
+it, multiplied by `scale`, to the feed functions.
+
+Each spectrum interval is visited once and integrated over the groups its equivalent-proton
+image overlaps, found by bisection on the group boundaries, rather than every interval being
+tested against every group. Only the part of an interval that falls inside a group is taken,
+and it is integrated between the centre-of-mass energies bounding that part, so that a group
+narrower than the tabulation still receives its share and one wider than it receives the
+whole. The
 spectrum being linear over an interval, the number of products follows the trapezoidal rule
 and the energy they carry the closed form of the quadratic integrand, corrected for the
 recoil of the centre of mass; for a histogram spectrum both reduce to exact rectangle rules.
@@ -838,32 +911,44 @@ contribution by the Kalbach density at its emission cosine and by the Legendre p
 of the laboratory cosine that cosine reaches.
 
 # Input Argument(s)
-- `spectra` : prepared spectra, from `equivalent_proton_spectra`.
-- `Ef⁺::Float64` : lower boundary of the outgoing group [mₑc²].
-- `Ef⁻::Float64` : upper boundary of the outgoing group [mₑc²].
+- `𝓕::Array{Float64,2}` : feed function to add to [cm²], size (Ng+1, L+1).
+- `𝓕ₑ::Vector{Float64}` : energy-weighted feed function to add to [cm² × mₑc²].
+- `spectra::Vector{EquivalentProtonSpectrum}` : prepared spectra, from
+  `equivalent_proton_spectra`.
+- `Eout::Vector{Float64}` : outgoing energy group boundaries [mₑc²], decreasing.
+- `Ng::Int64` : number of outgoing energy groups.
 - `L::Int64` : Legendre truncation order.
+- `scale::Float64` : factor applied to every contribution, the atomic fraction of the
+  isotope in the material.
 
 # Output Argument(s)
-- `𝓕i::Vector{Float64}` : equivalent protons produced in the group, per moment [cm²].
-- `𝓕iₑ::Float64` : energy they carry [cm² × mₑc²].
+N/A
 
 # Reference(s)
 - Salvat & Quesada (2020), NIMB 475, 49–62, §4.2 equivalent-proton method.
 - Kalbach (1988), Phys. Rev. C 37, 2350.
 """
-function integrate_equivalent_proton_group(spectra, Ef⁺::Float64, Ef⁻::Float64, L::Int64)
+function integrate_equivalent_proton_groups!(𝓕::Array{Float64,2}, 𝓕ₑ::Vector{Float64},
+        spectra::Vector{EquivalentProtonSpectrum}, Eout::Vector{Float64}, Ng::Int64,
+        L::Int64, scale::Float64)
 
     eV_per_mc2 = M_E_C2_MEV * 1e6
-    𝓕i = zeros(L+1)
-    𝓕iₑ = 0.0
-    Ef⁻ <= Ef⁺ && return 𝓕i, 𝓕iₑ
+    Pl = zeros(L+1)
 
     for s in spectra
         n = length(s.E_eq)
+        n < 2 && continue
+
+        # Position of each node among the group boundaries, the first boundary at or below
+        # it, walked from the previous node since consecutive nodes are close.
+        k_next = searchsortedfirst(Eout, s.E_eq[1]; rev=true)
         for j in 1:n-1
+            k_this = k_next
+            k_next = walk_decreasing_boundaries(Eout, s.E_eq[j+1], k_this)
+
             # The transformation is monotone over an interval, but not always increasing.
             E_eq_lo, E_eq_hi = minmax(s.E_eq[j], s.E_eq[j+1])
-            (E_eq_hi <= E_eq_lo || E_eq_hi <= Ef⁺ || E_eq_lo >= Ef⁻) && continue
+            E_eq_hi <= E_eq_lo && continue
 
             E_cm_lo, E_cm_hi = s.E_cm[j], s.E_cm[j+1]
             E_cm_hi <= E_cm_lo && continue
@@ -874,75 +959,86 @@ function integrate_equivalent_proton_group(spectra, Ef⁺::Float64, Ef⁻::Float
             f_up = s.LEP == 1 ? f_lo : s.f[j+1]
             (f_lo <= 0.0 && f_up <= 0.0) && continue
 
-            a = max(E_eq_lo, Ef⁺)
-            b = min(E_eq_hi, Ef⁻)
-            b <= a && continue
+            # Groups the interval may overlap: group gf spans [Eout[gf+1], Eout[gf]], with
+            # the boundaries decreasing. The range is taken one group wide on each side and
+            # the exact test made below.
+            gf_first = max(min(k_this, k_next) - 1, 1)
+            gf_last  = min(max(k_this, k_next), Ng)
 
-            # Back to the centre-of-mass energies feeding this group. The ends of the
-            # interval are known exactly and must not be taken through the inverse map:
-            # rounding there would shave a sliver off every interval.
-            local E_cm_a, E_cm_b
-            if s.is_angular
-                Ea = a <= E_eq_lo ? nothing :
-                     lab_to_cm_energy(interp_linear(s.E_eq_tbl, s.E_b_tbl, a) * eV_per_mc2,
-                                      s.mu_cm, s.E_shift, E_cm_lo, E_cm_hi)
-                Eb = b >= E_eq_hi ? nothing :
-                     lab_to_cm_energy(interp_linear(s.E_eq_tbl, s.E_b_tbl, b) * eV_per_mc2,
-                                      s.mu_cm, s.E_shift, E_cm_lo, E_cm_hi)
-                lo = isnothing(Ea) ? (s.E_eq[j] <= s.E_eq[j+1] ? E_cm_lo : E_cm_hi) : Ea
-                hi = isnothing(Eb) ? (s.E_eq[j] <= s.E_eq[j+1] ? E_cm_hi : E_cm_lo) : Eb
-                E_cm_a, E_cm_b = minmax(lo, hi)
-            else
-                E_cm_a = a <= E_eq_lo ? E_cm_lo :
-                    clamp(interp_linear(s.E_eq_tbl, s.E_b_tbl, a) * eV_per_mc2, E_cm_lo, E_cm_hi)
-                E_cm_b = b >= E_eq_hi ? E_cm_hi :
-                    clamp(interp_linear(s.E_eq_tbl, s.E_b_tbl, b) * eV_per_mc2, E_cm_lo, E_cm_hi)
-            end
-            ΔE = E_cm_b - E_cm_a
-            ΔE <= 0.0 && continue
+            for gf in gf_first:gf_last
+                Ef⁻ = Eout[gf]; Ef⁺ = Eout[gf+1]
+                (Ef⁻ <= Ef⁺ || E_eq_hi <= Ef⁺ || E_eq_lo >= Ef⁻) && continue
 
-            u_a = (E_cm_a - E_cm_lo) / (E_cm_hi - E_cm_lo)
-            u_b = (E_cm_b - E_cm_lo) / (E_cm_hi - E_cm_lo)
-            f_a = f_lo + u_a * (f_up - f_lo)
-            f_b = f_lo + u_b * (f_up - f_lo)
-            df = f_b - f_a
+                a = max(E_eq_lo, Ef⁺)
+                b = min(E_eq_hi, Ef⁻)
+                b <= a && continue
 
-            mass   = 0.5 * (f_a + f_b) * ΔE
-            mass_E = ΔE * (f_a * E_cm_a + (f_a * ΔE + df * E_cm_a) / 2 +
-                           df * ΔE / 3) / eV_per_mc2
-
-            E_cm_mid = 0.5 * (E_cm_a + E_cm_b)
-            E_eq_mid = 0.5 * (a + b)
-
-            if s.is_angular
-                # The energy the products carry is their laboratory one: the
-                # centre-of-mass part is integrated exactly, the recoil taken at the
-                # middle of the piece.
-                mass_E += mass * (s.E_shift +
-                          2 * sqrt(max(s.E_shift * E_cm_mid, 0.0)) * s.mu_cm) / eV_per_mc2
-                E_lab_mid, mu_lab = cm_to_lab(E_cm_mid, s.mu_cm, s.E_shift)
-                w = (E_lab_mid / eV_per_mc2) / E_eq_mid
-
-                a_mid = 0.5 * (eval_spectrum(s.E_cm, s.a, E_cm_a, 2) +
-                               eval_spectrum(s.E_cm, s.a, E_cm_b, 2))
-                r_mid = 0.5 * (eval_spectrum(s.E_cm, s.r, E_cm_a, 2) +
-                               eval_spectrum(s.E_cm, s.r, E_cm_b, 2))
-                g = kalbach_angular_density(s.mu_cm, a_mid, r_mid) * s.w_mu
-
-                Pl = legendre_polynomials_up_to_L(L, mu_lab)
-                for l in 0:L
-                    𝓕i[l+1] += s.σy * mass * w * g * Pl[l+1]
+                # Back to the centre-of-mass energies feeding this group. The ends of the
+                # interval are known exactly and must not be taken through the inverse map:
+                # rounding there would shave a sliver off every interval.
+                local E_cm_a, E_cm_b
+                if s.is_angular
+                    Ea = a <= E_eq_lo ? nothing :
+                         lab_to_cm_energy(interp_linear(s.E_eq_tbl, s.E_b_tbl, a) * eV_per_mc2,
+                                          s.mu_cm, s.E_shift, E_cm_lo, E_cm_hi)
+                    Eb = b >= E_eq_hi ? nothing :
+                         lab_to_cm_energy(interp_linear(s.E_eq_tbl, s.E_b_tbl, b) * eV_per_mc2,
+                                          s.mu_cm, s.E_shift, E_cm_lo, E_cm_hi)
+                    lo = isnothing(Ea) ? (s.E_eq[j] <= s.E_eq[j+1] ? E_cm_lo : E_cm_hi) : Ea
+                    hi = isnothing(Eb) ? (s.E_eq[j] <= s.E_eq[j+1] ? E_cm_hi : E_cm_lo) : Eb
+                    E_cm_a, E_cm_b = minmax(lo, hi)
+                else
+                    E_cm_a = a <= E_eq_lo ? E_cm_lo :
+                        clamp(interp_linear(s.E_eq_tbl, s.E_b_tbl, a) * eV_per_mc2, E_cm_lo, E_cm_hi)
+                    E_cm_b = b >= E_eq_hi ? E_cm_hi :
+                        clamp(interp_linear(s.E_eq_tbl, s.E_b_tbl, b) * eV_per_mc2, E_cm_lo, E_cm_hi)
                 end
-                𝓕iₑ += s.σy * mass_E * g
-            else
-                w = (E_cm_mid / eV_per_mc2) / E_eq_mid
-                𝓕i[1] += s.σy * mass * w
-                𝓕iₑ += s.σy * mass_E
+                ΔE = E_cm_b - E_cm_a
+                ΔE <= 0.0 && continue
+
+                u_a = (E_cm_a - E_cm_lo) / (E_cm_hi - E_cm_lo)
+                u_b = (E_cm_b - E_cm_lo) / (E_cm_hi - E_cm_lo)
+                f_a = f_lo + u_a * (f_up - f_lo)
+                f_b = f_lo + u_b * (f_up - f_lo)
+                df = f_b - f_a
+
+                mass   = 0.5 * (f_a + f_b) * ΔE
+                mass_E = ΔE * (f_a * E_cm_a + (f_a * ΔE + df * E_cm_a) / 2 +
+                               df * ΔE / 3) / eV_per_mc2
+
+                E_cm_mid = 0.5 * (E_cm_a + E_cm_b)
+                E_eq_mid = 0.5 * (a + b)
+
+                if s.is_angular
+                    # The energy the products carry is their laboratory one: the
+                    # centre-of-mass part is integrated exactly, the recoil taken at the
+                    # middle of the piece.
+                    mass_E += mass * (s.E_shift +
+                              2 * sqrt(max(s.E_shift * E_cm_mid, 0.0)) * s.mu_cm) / eV_per_mc2
+                    E_lab_mid, mu_lab = cm_to_lab(E_cm_mid, s.mu_cm, s.E_shift)
+                    w = (E_lab_mid / eV_per_mc2) / E_eq_mid
+
+                    # Slope and precompound fraction are linear over the interval.
+                    u_mid = 0.5 * (u_a + u_b)
+                    a_mid = s.a[j] + u_mid * (s.a[j+1] - s.a[j])
+                    r_mid = s.r[j] + u_mid * (s.r[j+1] - s.r[j])
+                    g = kalbach_angular_density(s.mu_cm, a_mid, r_mid) * s.w_mu
+
+                    legendre_polynomials_up_to_L!(Pl, L, mu_lab)
+                    for l in 0:L
+                        𝓕[gf,l+1] += scale * s.σy * mass * w * g * Pl[l+1]
+                    end
+                    𝓕ₑ[gf] += scale * s.σy * mass_E * g
+                else
+                    w = (E_cm_mid / eV_per_mc2) / E_eq_mid
+                    𝓕[gf,1] += scale * s.σy * mass * w
+                    𝓕ₑ[gf] += scale * s.σy * mass_E
+                end
             end
         end
     end
 
-    return 𝓕i, 𝓕iₑ
+    return nothing
 end
 
 """
@@ -1081,29 +1177,77 @@ to be computed whenever the MF=6 records carry the precompound fraction alone, `
 """
 function kalbach_slope(E_in::Float64, E_out::Float64, Z_target::Int, A_target::Int,
         ZAP_in::Int, ZAP_out::Int)
+    return kalbach_slope(E_in, E_out, kalbach_slope_constants(Z_target, A_target, ZAP_in, ZAP_out))
+end
 
-    (haskey(_KALBACH_PARTICLES, ZAP_in) && haskey(_KALBACH_PARTICLES, ZAP_out)) || return 0.0
+"""
+    kalbach_slope_constants(Z_target::Int, A_target::Int, ZAP_in::Int, ZAP_out::Int)
+
+Gives the part of the Kalbach slope systematics that depends on the channel alone — the
+masses of the compound and residual nuclei, the two separation energies and the product of
+the particle factors — so that it is computed once per channel rather than at every
+outgoing energy.
+
+# Input Argument(s)
+- `Z_target::Int` : charge of the target nucleus.
+- `A_target::Int` : mass number of the target nucleus.
+- `ZAP_in::Int` : ENDF identifier of the incident particle.
+- `ZAP_out::Int` : ENDF identifier of the emitted particle.
+
+# Output Argument(s)
+- `c::NamedTuple` : channel constants, with `is_open` false when the systematics does not
+  apply to the channel.
+
+# Reference(s)
+- Kalbach (1988), Phys. Rev. C 37, 2350, Eqs. (4) to (10).
+"""
+function kalbach_slope_constants(Z_target::Int, A_target::Int, ZAP_in::Int, ZAP_out::Int)
+    closed = (is_open=false, A_target=0.0, A_C=0.0, A_B=0.0, S_a=0.0, S_b=0.0, Mm=0.0)
+    (haskey(_KALBACH_PARTICLES, ZAP_in) && haskey(_KALBACH_PARTICLES, ZAP_out)) || return closed
     pa = _KALBACH_PARTICLES[ZAP_in]
     pb = _KALBACH_PARTICLES[ZAP_out]
 
     # Compound nucleus, and what is left after each particle leaves it.
     Z_C, A_C = Z_target + pa.Z, A_target + pa.A
     Z_B, A_B = Z_C - pb.Z, A_C - pb.A
-    (A_B < 1 || Z_B < 0 || A_target < 1) && return 0.0
+    (A_B < 1 || Z_B < 0 || A_target < 1) && return closed
 
     S_a = kalbach_separation_energy(Z_C, A_C, Z_target, A_target, pa.I)
     S_b = kalbach_separation_energy(Z_C, A_C, Z_B, A_B, pb.I)
+    return (is_open=true, A_target=Float64(A_target), A_C=Float64(A_C), A_B=Float64(A_B),
+            S_a=Float64(S_a), S_b=Float64(S_b), Mm=Float64(pa.M * pb.m))
+end
+
+"""
+    kalbach_slope(E_in::Float64, E_out::Float64, c::NamedTuple)
+
+Gives the slope `a` of the Kalbach-Mann angular distribution from the channel constants of
+`kalbach_slope_constants`.
+
+# Input Argument(s)
+- `E_in::Float64` : incident energy in the laboratory [MeV].
+- `E_out::Float64` : emission energy in the centre of mass [MeV].
+- `c::NamedTuple` : channel constants.
+
+# Output Argument(s)
+- `a::Float64` : slope of the angular distribution, zero when the channel is closed.
+
+# Reference(s)
+- Kalbach (1988), Phys. Rev. C 37, 2350, Eqs. (5) to (10).
+"""
+function kalbach_slope(E_in::Float64, E_out::Float64, c::NamedTuple)
+    c.is_open || return 0.0
 
     # Entrance and exit channel energies of the systematics.
-    e_a = E_in * A_target / A_C + S_a
-    e_b = E_out * A_C / A_B + S_b
+    e_a = E_in * c.A_target / c.A_C + c.S_a
+    e_b = E_out * c.A_C / c.A_B + c.S_b
     (e_a <= 0.0 || e_b <= 0.0) && return 0.0
 
     # The two breakpoints cap the entrance energy entering each term.
     X1 = e_b * min(e_a, 130.0) / e_a
     X3 = e_b * min(e_a,  41.0) / e_a
 
-    return 0.04 * X1 + 1.8e-6 * X1^3 + 6.7e-7 * pa.M * pb.m * X3^4
+    return 0.04 * X1 + 1.8e-6 * X1^3 + 6.7e-7 * c.Mm * X3^4
 end
 
 """

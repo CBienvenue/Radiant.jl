@@ -230,8 +230,8 @@ energy they carry is preserved.
 
 For each isotope, `equivalent_proton_spectra` interpolates the outgoing spectrum of every
 production channel at the incident energy and carries its energy points onto the
-equivalent-proton scale; each outgoing group is then integrated over those spectra by
-`integrate_equivalent_proton_group`. A group narrower than the tabulation receives its
+equivalent-proton scale; the outgoing groups are then integrated over those spectra by
+`integrate_equivalent_proton_groups!`. A group narrower than the tabulation receives its
 share of the interval covering it and one wider than it receives the whole, so both the
 number of equivalent protons and the energy they carry are conserved whatever the group
 structure.
@@ -315,19 +315,8 @@ for i in range(1,Nz)
                                             Z, ωz, ρ, state_of_matter, I_eff)
         isempty(spectra) && continue
 
-        # Loop over outgoing groups
-        for gf in range(1,Ng)
-
-            # Final energy group
-            Ef⁻ = Eout[gf]; Ef⁺ = Eout[gf+1]
-
-            # Integration over the energy group
-            𝓕i, 𝓕iₑ = integrate_equivalent_proton_group(spectra, Ef⁺, Ef⁻, L)
-            𝓕i[1] == 0.0 && continue
-
-            𝓕[gf,:] .+= 𝓕i  .* (atz[i] * atai)
-            𝓕ₑ[gf]  += 𝓕iₑ  * (atz[i] * atai)
-        end
+        # Integration over the outgoing energy groups
+        integrate_equivalent_proton_groups!(𝓕, 𝓕ₑ, spectra, Eout, Ng, L, atz[i] * atai)
     end
 end
 return 𝓕, 𝓕ₑ
