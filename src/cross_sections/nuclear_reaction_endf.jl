@@ -729,7 +729,10 @@ for the group integration.
 - `E_shift::Float64` : recoil energy of the centre of mass [eV].
 - `a::Vector{Float64}` : Kalbach slope on the grid.
 - `r::Vector{Float64}` : Kalbach precompound fraction on the grid.
-- `is_angular::Bool` : whether the angular distribution is followed.
+- `is_angular::Bool` : whether the emission is carried from the centre of mass to the
+  laboratory, node by node over the emission cosine.
+- `is_lab_isotropic::Bool` : whether only the Legendre moment of order zero is filled, the
+  laboratory energies being kept but the laboratory angles discarded.
 """
 struct EquivalentProtonSpectrum
     E_cm       :: Vector{Float64}
@@ -744,7 +747,8 @@ struct EquivalentProtonSpectrum
     E_shift    :: Float64
     a          :: Vector{Float64}
     r          :: Vector{Float64}
-    is_angular :: Bool
+    is_angular       :: Bool
+    is_lab_isotropic :: Bool
 end
 
 """
@@ -760,12 +764,14 @@ scale by CSDA range matching.
 With `angular_distribution` left at `"isotropic"`, one entry per channel is prepared, the
 spectrum being read as the laboratory one and the emission taken as isotropic.
 
-With `"true-angular"`, the Kalbach-Mann distribution is followed: one entry is prepared per
-channel and per node of a Gauss-Legendre quadrature over the emission cosine, each carrying
-the energies and angles that node reaches in the laboratory. The laboratory energy does not
-grow monotonically with the centre-of-mass one at backward angles, so the grid of such a
-node is split at the turning energy, which leaves each of its intervals monotone and so
-integrable by the same rule as the rest.
+With any other choice, one entry is prepared per channel and per node of a Gauss-Legendre
+quadrature over the emission cosine in the centre of mass, each carrying the energies and
+angles that node reaches in the laboratory. The laboratory energy does not grow
+monotonically with the centre-of-mass one at backward angles, so the grid of such a node is
+split at the turning energy, which leaves each of its intervals monotone and so integrable
+by the same rule as the rest. `"true-angular"` weighs the nodes by the Kalbach-Mann
+distribution; `"isotropic_CM"` and `"isotropic_lab"` weigh them evenly, the emission being
+isotropic in the centre of mass, the latter then keeping the laboratory energies only.
 
 # Input Argument(s)
 - `interaction::Nuclear_Reaction` : nuclear reaction structure, holding the range cache.
@@ -793,10 +799,13 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
 
     eV_per_mc2 = M_E_C2_MEV * 1e6
     spectra = EquivalentProtonSpectrum[]
-    is_angular = interaction.get_angular_distribution() == "true-angular"
+    mode = interaction.get_angular_distribution()
+    is_angular = mode != "isotropic"           # carried from the centre of mass, node by node
+    is_kalbach = mode == "true-angular"        # nodes weighed by Kalbach-Mann, else evenly
+    is_lab_isotropic = mode == "isotropic_lab" # laboratory angles discarded
 
-    # Emission cosines. An isotropic emission needs none: a single entry stands for the
-    # whole sphere, with the spectrum read as the laboratory one.
+    # Emission cosines. The plain isotropic emission needs none: a single entry stands for
+    # the whole sphere, with the spectrum read as the laboratory one.
     if is_angular
         u_mu, w_mu = quadrature(_N_ANGULAR_NODES, "gauss-legendre")
     else
@@ -827,10 +836,10 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
         E_shift = is_angular ? cm_recoil_energy(E_in, 1, A_target, A_b) : 0.0
 
         # Kalbach slope and precompound fraction along the spectrum, both independent of
-        # the emission cosine.
+        # the emission cosine. Left at zero, the angular density is flat.
         a_grid = zeros(length(E_cm))
         r_grid = zeros(length(E_cm))
-        if is_angular
+        if is_kalbach
             kc = kalbach_slope_constants(Z_target, A_target, 1001, channel.ZAP)
             for j in eachindex(E_cm)
                 a_grid[j] = kalbach_slope(E_in / 1e6, E_cm[j] / 1e6, kc)
@@ -867,7 +876,8 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
 
             push!(spectra, EquivalentProtonSpectrum(E_node, f_node, channel.kalbach.LEP,
                             E_eq, σ_ch * BARN_TO_CM2 * y_ch, E_b_tbl, E_eq_tbl,
-                            mu_cm, w_mu[n], E_shift, a_node, r_node, is_angular))
+                            mu_cm, w_mu[n], E_shift, a_node, r_node, is_angular,
+                            is_lab_isotropic))
         end
     end
 
@@ -920,9 +930,10 @@ spectrum being linear over an interval, the number of products follows the trape
 and the energy they carry the closed form of the quadratic integrand, corrected for the
 recoil of the centre of mass; for a histogram spectrum both reduce to exact rectangle rules.
 
-An isotropic emission fills the moment of order zero alone. A followed one weighs each
-contribution by the Kalbach density at its emission cosine and by the Legendre polynomials
-of the laboratory cosine that cosine reaches.
+An emission isotropic in the laboratory fills the moment of order zero alone. One carried
+from the centre of mass weighs each contribution by the angular density at its emission
+cosine, Kalbach-Mann or flat, and by the Legendre polynomials of the laboratory cosine that
+cosine reaches, unless the laboratory angles are discarded.
 
 # Input Argument(s)
 - `𝓕::Array{Float64,2}` : feed function to add to [cm²], size (Ng+1, L+1).
@@ -1038,9 +1049,13 @@ function integrate_equivalent_proton_groups!(𝓕::Array{Float64,2}, 𝓕ₑ::Ve
                     r_mid = s.r[j] + u_mid * (s.r[j+1] - s.r[j])
                     g = kalbach_angular_density(s.mu_cm, a_mid, r_mid) * s.w_mu
 
-                    legendre_polynomials_up_to_L!(Pl, L, mu_lab)
-                    for l in 0:L
-                        𝓕[gf,l+1] += scale * s.σy * mass * w * g * Pl[l+1]
+                    if s.is_lab_isotropic
+                        𝓕[gf,1] += scale * s.σy * mass * w * g
+                    else
+                        legendre_polynomials_up_to_L!(Pl, L, mu_lab)
+                        for l in 0:L
+                            𝓕[gf,l+1] += scale * s.σy * mass * w * g * Pl[l+1]
+                        end
                     end
                     𝓕ₑ[gf] += scale * s.σy * mass_E * g
                 else

@@ -121,10 +121,12 @@ Two interaction modes are supported via `interaction_types`:
   products. Empty, the default, lets each evaluation decide: the non-elastic reactions it
   tabulates in both MF=3 and MF=6, reduced by the ENDF sum rules so that no reaction is
   counted twice. A non-empty list overrides that choice.
-- `angular_distribution::String = "isotropic"` : how the equivalent protons are emitted,
-  either `"isotropic"`, filling the Legendre moment of order zero alone, or
-  `"true-angular"`, following the Kalbach-Mann distribution of the product and carrying it
-  from the centre of mass to the laboratory.
+- `angular_distribution::String = "isotropic"` : how the equivalent protons are emitted:
+  `"isotropic"`, the spectrum read as the laboratory one and the Legendre moment of order
+  zero filled alone; `"isotropic_lab"`, the same but with the laboratory energies of an
+  emission isotropic in the centre of mass; `"isotropic_CM"`, an emission isotropic in the
+  centre of mass carried to the laboratory, energies and angles; or `"true-angular"`, the
+  Kalbach-Mann distribution of the product carried to the laboratory.
 - `is_neutral_escape::Bool = false` : whether the neutrons and photons emitted by the
   reactions are taken to leave the control volume. They are transported by nothing, so
   their energy is deposited where the reaction happened by default; set to `true`, that
@@ -568,7 +570,17 @@ end
 Set how the equivalent protons are emitted.
 
 - `"isotropic"` : the emission is spread evenly over the sphere, so only the Legendre
-  moment of order zero is filled. The cheapest choice, and a first approximation only.
+  moment of order zero is filled, and the tabulated spectrum is used as it stands. The
+  cheapest choice, and a first approximation only: the evaluations give the light products
+  in the centre of mass, whose motion it ignores.
+- `"isotropic_lab"` : the emission is isotropic in the centre of mass and its energies are
+  carried to the laboratory, where a centre-of-mass energy E spreads evenly between
+  (√E − √E_s)² and (√E + √E_s)², E_s being the energy the motion of the centre of mass
+  gives the product; the mean grows by E_s. The laboratory angles are then discarded and
+  only the Legendre moment of order zero is filled, as with `"isotropic"`.
+- `"isotropic_CM"` : as `"isotropic_lab"`, but the laboratory angles are kept, so the
+  emission comes out peaked forward by the motion of the centre of mass and every Legendre
+  moment is filled. It differs from `"true-angular"` only in the flat angular density.
 - `"true-angular"` : the Kalbach-Mann distribution of the product is followed. Its slope
   comes from the Kalbach systematics, the evaluations tabulating the precompound fraction
   alone, and the emission is carried from the centre of mass, where the distribution is
@@ -582,7 +594,8 @@ degrees from the beam on carbon and at 2 degrees on lead.
 
 # Input Argument(s)
 - `this::Nuclear_Reaction` : nuclear reaction structure.
-- `angular_distribution::String` : `"isotropic"` or `"true-angular"`.
+- `angular_distribution::String` : `"isotropic"`, `"isotropic_lab"`, `"isotropic_CM"` or
+  `"true-angular"`.
 
 # Output Argument(s)
 N/A
@@ -598,9 +611,9 @@ julia> nr.set_angular_distribution("true-angular")
 - Kalbach (1988), Phys. Rev. C 37, 2350.
 """
 function set_angular_distribution(this::Nuclear_Reaction, angular_distribution::String)
-    if angular_distribution ∉ ("isotropic", "true-angular")
+    if angular_distribution ∉ ("isotropic", "isotropic_lab", "isotropic_CM", "true-angular")
         error("Unknown angular distribution: $(angular_distribution). It should be " *
-              "either isotropic or true-angular.")
+              "isotropic, isotropic_lab, isotropic_CM or true-angular.")
     end
     this.angular_distribution = angular_distribution
 end
@@ -614,7 +627,8 @@ Get how the equivalent protons are emitted.
 - `this::Nuclear_Reaction` : nuclear reaction structure.
 
 # Output Argument(s)
-- `angular_distribution::String` : `"isotropic"` or `"true-angular"`.
+- `angular_distribution::String` : `"isotropic"`, `"isotropic_lab"`, `"isotropic_CM"` or
+  `"true-angular"`.
 """
 function get_angular_distribution(this::Nuclear_Reaction)
     return this.angular_distribution
