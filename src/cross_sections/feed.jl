@@ -236,8 +236,8 @@ share of the interval covering it and one wider than it receives the whole, so b
 number of equivalent protons and the energy they carry are conserved whatever the group
 structure.
 
-With `"isotropic"` or `"isotropic_lab"` the emission is isotropic in the laboratory and only
-the Legendre moment L=0 is filled; with `"isotropic_CM"` or `"true-angular"` every moment is.
+With `"isotropic_lab"` only the Legendre moment L=0 is filled; with `"isotropic_CM"` or
+`"true-angular"` every moment is.
 
 # Input Argument(s)
 - `Z::Vector{Int64}` : atomic numbers of the elements composing the material.

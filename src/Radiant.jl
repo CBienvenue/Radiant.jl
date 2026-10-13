@@ -62,7 +62,7 @@ module Radiant
         "inelastic_collision_heavy_particle.jl",
         "soft_catastrophic_cutoff.jl",
         "endf_reading.jl",
-        "scattering_kinematics.jl",
+        "reaction_kinematics.jl",
         "elastic_scattering_endf.jl",
         "nuclear_reaction_endf.jl"
     ]

@@ -712,9 +712,9 @@ const _N_ANGULAR_NODES = 16
 """
     EquivalentProtonSpectrum
 
-Outgoing spectrum of one production channel at one incident energy, and at one emission
-cosine when the angular distribution is followed, prepared by `equivalent_proton_spectra`
-for the group integration.
+Outgoing spectrum of one production channel at one incident energy and at one emission
+cosine in the centre of mass, prepared by `equivalent_proton_spectra` for the group
+integration.
 
 # Field(s)
 - `E_cm::Vector{Float64}` : outgoing energy grid in the centre of mass [eV].
@@ -729,8 +729,6 @@ for the group integration.
 - `E_shift::Float64` : recoil energy of the centre of mass [eV].
 - `a::Vector{Float64}` : Kalbach slope on the grid.
 - `r::Vector{Float64}` : Kalbach precompound fraction on the grid.
-- `is_angular::Bool` : whether the emission is carried from the centre of mass to the
-  laboratory, node by node over the emission cosine.
 - `is_lab_isotropic::Bool` : whether only the Legendre moment of order zero is filled, the
   laboratory energies being kept but the laboratory angles discarded.
 """
@@ -747,7 +745,6 @@ struct EquivalentProtonSpectrum
     E_shift    :: Float64
     a          :: Vector{Float64}
     r          :: Vector{Float64}
-    is_angular       :: Bool
     is_lab_isotropic :: Bool
 end
 
@@ -761,11 +758,7 @@ of an isotope: the channel cross-section and yield at that energy, the outgoing 
 interpolated there, and the energies of that spectrum carried onto the equivalent-proton
 scale by CSDA range matching.
 
-With `angular_distribution` left at `"isotropic"`, one entry per channel is prepared, the
-spectrum being read as the laboratory one and the emission taken as isotropic.
-
-With any other choice, one entry is prepared per channel and per node of a Gauss-Legendre
-quadrature over the emission cosine in the centre of mass, each carrying the energies and
+One entry is prepared per channel and per node of a Gauss-Legendre quadrature over the emission cosine in the centre of mass, each carrying the energies and
 angles that node reaches in the laboratory. The laboratory energy does not grow
 monotonically with the centre-of-mass one at backward angles, so the grid of such a node is
 split at the turning energy, which leaves each of its intervals monotone and so integrable
@@ -786,8 +779,7 @@ isotropic in the centre of mass, the latter then keeping the laboratory energies
 - `I_eff::Float64` : effective mean excitation energy [mₑc²]; NaN to use the tables.
 
 # Output Argument(s)
-- `spectra::Vector{EquivalentProtonSpectrum}` : one entry per channel, or per channel and
-  angular node.
+- `spectra::Vector{EquivalentProtonSpectrum}` : one entry per channel and angular node.
 
 # Reference(s)
 - Salvat & Quesada (2020), NIMB 475, 49–62, §4.2 equivalent-proton method.
@@ -800,17 +792,11 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
     eV_per_mc2 = M_E_C2_MEV * 1e6
     spectra = EquivalentProtonSpectrum[]
     mode = interaction.get_angular_distribution()
-    is_angular = mode != "isotropic"           # carried from the centre of mass, node by node
     is_kalbach = mode == "true-angular"        # nodes weighed by Kalbach-Mann, else evenly
     is_lab_isotropic = mode == "isotropic_lab" # laboratory angles discarded
 
-    # Emission cosines. The plain isotropic emission needs none: a single entry stands for
-    # the whole sphere, with the spectrum read as the laboratory one.
-    if is_angular
-        u_mu, w_mu = quadrature(_N_ANGULAR_NODES, "gauss-legendre")
-    else
-        u_mu, w_mu = [0.0], [1.0]
-    end
+    # Emission cosines in the centre of mass
+    u_mu, w_mu = quadrature(_N_ANGULAR_NODES, "gauss-legendre")
 
     for channel in channels
         # Only the charged products are transported; the neutrons and the photons are
@@ -830,10 +816,9 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
         (E_b_tbl, E_eq_tbl, _) = get_or_build_eq_cache!(
             interaction, channel.ZAP, Z, ωz, ρ, state_of_matter, I_eff)
 
-        # Recoil the centre of mass gives the product, zero when the emission is isotropic
-        # and the spectrum is read as the laboratory one.
+        # Energy the motion of the centre of mass gives the product
         A_b = haskey(_KALBACH_PARTICLES, channel.ZAP) ? _KALBACH_PARTICLES[channel.ZAP].A : 1
-        E_shift = is_angular ? cm_recoil_energy(E_in, 1, A_target, A_b) : 0.0
+        E_shift = cm_recoil_energy(E_in, 1, A_target, A_b)
 
         # Kalbach slope and precompound fraction along the spectrum, both independent of
         # the emission cosine. Left at zero, the angular density is flat.
@@ -852,32 +837,29 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
             # Split the grid where the laboratory energy turns, so that every interval of
             # this node is monotone under the transformation.
             E_node, f_node, a_node, r_node = E_cm, f, a_grid, r_grid
-            if is_angular
-                E_turn = cm_turning_energy(mu_cm, E_shift)
-                if E_cm[1] < E_turn < E_cm[end]
-                    k = searchsortedlast(E_cm, E_turn)
-                    E_node = vcat(E_cm[1:k], E_turn, E_cm[k+1:end])
-                    f_node = vcat(f[1:k], eval_spectrum(E_cm, f, E_turn, channel.kalbach.LEP),
-                                  f[k+1:end])
-                    a_node = vcat(a_grid[1:k], eval_spectrum(E_cm, a_grid, E_turn, 2),
-                                  a_grid[k+1:end])
-                    r_node = vcat(r_grid[1:k], eval_spectrum(E_cm, r_grid, E_turn, 2),
-                                  r_grid[k+1:end])
-                end
+            E_turn = cm_turning_energy(mu_cm, E_shift)
+            if E_cm[1] < E_turn < E_cm[end]
+                k = searchsortedlast(E_cm, E_turn)
+                E_node = vcat(E_cm[1:k], E_turn, E_cm[k+1:end])
+                f_node = vcat(f[1:k], eval_spectrum(E_cm, f, E_turn, channel.kalbach.LEP),
+                              f[k+1:end])
+                a_node = vcat(a_grid[1:k], eval_spectrum(E_cm, a_grid, E_turn, 2),
+                              a_grid[k+1:end])
+                r_node = vcat(r_grid[1:k], eval_spectrum(E_cm, r_grid, E_turn, 2),
+                              r_grid[k+1:end])
             end
 
             # The spectrum energies, carried to the laboratory and then onto the
             # equivalent-proton scale.
             E_eq = Vector{Float64}(undef, length(E_node))
             for j in eachindex(E_node)
-                E_lab = is_angular ? first(cm_to_lab(E_node[j], mu_cm, E_shift)) : E_node[j]
+                E_lab = first(cm_to_lab(E_node[j], mu_cm, E_shift))
                 E_eq[j] = interp_linear(E_b_tbl, E_eq_tbl, E_lab / eV_per_mc2)
             end
 
             push!(spectra, EquivalentProtonSpectrum(E_node, f_node, channel.kalbach.LEP,
                             E_eq, σ_ch * BARN_TO_CM2 * y_ch, E_b_tbl, E_eq_tbl,
-                            mu_cm, w_mu[n], E_shift, a_node, r_node, is_angular,
-                            is_lab_isotropic))
+                            mu_cm, w_mu[n], E_shift, a_node, r_node, is_lab_isotropic))
         end
     end
 
@@ -930,10 +912,10 @@ spectrum being linear over an interval, the number of products follows the trape
 and the energy they carry the closed form of the quadratic integrand, corrected for the
 recoil of the centre of mass; for a histogram spectrum both reduce to exact rectangle rules.
 
-An emission isotropic in the laboratory fills the moment of order zero alone. One carried
-from the centre of mass weighs each contribution by the angular density at its emission
-cosine, Kalbach-Mann or flat, and by the Legendre polynomials of the laboratory cosine that
-cosine reaches, unless the laboratory angles are discarded.
+Each contribution is weighed by the angular density at its emission cosine in the centre
+of mass, Kalbach-Mann or flat, and by the Legendre polynomials of the laboratory cosine
+that cosine reaches; when the laboratory angles are discarded, the moment of order zero is
+filled alone.
 
 # Input Argument(s)
 - `𝓕::Array{Float64,2}` : feed function to add to [cm²], size (Ng+1, L+1).
@@ -1001,23 +983,15 @@ function integrate_equivalent_proton_groups!(𝓕::Array{Float64,2}, 𝓕ₑ::Ve
                 # Back to the centre-of-mass energies feeding this group. The ends of the
                 # interval are known exactly and must not be taken through the inverse map:
                 # rounding there would shave a sliver off every interval.
-                local E_cm_a, E_cm_b
-                if s.is_angular
-                    Ea = a <= E_eq_lo ? nothing :
-                         lab_to_cm_energy(interp_linear(s.E_eq_tbl, s.E_b_tbl, a) * eV_per_mc2,
-                                          s.mu_cm, s.E_shift, E_cm_lo, E_cm_hi)
-                    Eb = b >= E_eq_hi ? nothing :
-                         lab_to_cm_energy(interp_linear(s.E_eq_tbl, s.E_b_tbl, b) * eV_per_mc2,
-                                          s.mu_cm, s.E_shift, E_cm_lo, E_cm_hi)
-                    lo = isnothing(Ea) ? (s.E_eq[j] <= s.E_eq[j+1] ? E_cm_lo : E_cm_hi) : Ea
-                    hi = isnothing(Eb) ? (s.E_eq[j] <= s.E_eq[j+1] ? E_cm_hi : E_cm_lo) : Eb
-                    E_cm_a, E_cm_b = minmax(lo, hi)
-                else
-                    E_cm_a = a <= E_eq_lo ? E_cm_lo :
-                        clamp(interp_linear(s.E_eq_tbl, s.E_b_tbl, a) * eV_per_mc2, E_cm_lo, E_cm_hi)
-                    E_cm_b = b >= E_eq_hi ? E_cm_hi :
-                        clamp(interp_linear(s.E_eq_tbl, s.E_b_tbl, b) * eV_per_mc2, E_cm_lo, E_cm_hi)
-                end
+                Ea = a <= E_eq_lo ? nothing :
+                     lab_to_cm_energy(interp_linear(s.E_eq_tbl, s.E_b_tbl, a) * eV_per_mc2,
+                                      s.mu_cm, s.E_shift, E_cm_lo, E_cm_hi)
+                Eb = b >= E_eq_hi ? nothing :
+                     lab_to_cm_energy(interp_linear(s.E_eq_tbl, s.E_b_tbl, b) * eV_per_mc2,
+                                      s.mu_cm, s.E_shift, E_cm_lo, E_cm_hi)
+                lo = isnothing(Ea) ? (s.E_eq[j] <= s.E_eq[j+1] ? E_cm_lo : E_cm_hi) : Ea
+                hi = isnothing(Eb) ? (s.E_eq[j] <= s.E_eq[j+1] ? E_cm_hi : E_cm_lo) : Eb
+                E_cm_a, E_cm_b = minmax(lo, hi)
                 ΔE = E_cm_b - E_cm_a
                 ΔE <= 0.0 && continue
 
@@ -1034,35 +1008,28 @@ function integrate_equivalent_proton_groups!(𝓕::Array{Float64,2}, 𝓕ₑ::Ve
                 E_cm_mid = 0.5 * (E_cm_a + E_cm_b)
                 E_eq_mid = 0.5 * (a + b)
 
-                if s.is_angular
-                    # The energy the products carry is their laboratory one: the
-                    # centre-of-mass part is integrated exactly, the recoil taken at the
-                    # middle of the piece.
-                    mass_E += mass * (s.E_shift +
-                              2 * sqrt(max(s.E_shift * E_cm_mid, 0.0)) * s.mu_cm) / eV_per_mc2
-                    E_lab_mid, mu_lab = cm_to_lab(E_cm_mid, s.mu_cm, s.E_shift)
-                    w = (E_lab_mid / eV_per_mc2) / E_eq_mid
+                # The energy the products carry is their laboratory one: the centre-of-mass
+                # part is integrated exactly, the recoil taken at the middle of the piece.
+                mass_E += mass * (s.E_shift +
+                          2 * sqrt(max(s.E_shift * E_cm_mid, 0.0)) * s.mu_cm) / eV_per_mc2
+                E_lab_mid, mu_lab = cm_to_lab(E_cm_mid, s.mu_cm, s.E_shift)
+                w = (E_lab_mid / eV_per_mc2) / E_eq_mid
 
-                    # Slope and precompound fraction are linear over the interval.
-                    u_mid = 0.5 * (u_a + u_b)
-                    a_mid = s.a[j] + u_mid * (s.a[j+1] - s.a[j])
-                    r_mid = s.r[j] + u_mid * (s.r[j+1] - s.r[j])
-                    g = kalbach_angular_density(s.mu_cm, a_mid, r_mid) * s.w_mu
+                # Slope and precompound fraction are linear over the interval.
+                u_mid = 0.5 * (u_a + u_b)
+                a_mid = s.a[j] + u_mid * (s.a[j+1] - s.a[j])
+                r_mid = s.r[j] + u_mid * (s.r[j+1] - s.r[j])
+                g = kalbach_angular_density(s.mu_cm, a_mid, r_mid) * s.w_mu
 
-                    if s.is_lab_isotropic
-                        𝓕[gf,1] += scale * s.σy * mass * w * g
-                    else
-                        legendre_polynomials_up_to_L!(Pl, L, mu_lab)
-                        for l in 0:L
-                            𝓕[gf,l+1] += scale * s.σy * mass * w * g * Pl[l+1]
-                        end
-                    end
-                    𝓕ₑ[gf] += scale * s.σy * mass_E * g
+                if s.is_lab_isotropic
+                    𝓕[gf,1] += scale * s.σy * mass * w * g
                 else
-                    w = (E_cm_mid / eV_per_mc2) / E_eq_mid
-                    𝓕[gf,1] += scale * s.σy * mass * w
-                    𝓕ₑ[gf] += scale * s.σy * mass_E
+                    legendre_polynomials_up_to_L!(Pl, L, mu_lab)
+                    for l in 0:L
+                        𝓕[gf,l+1] += scale * s.σy * mass * w * g * Pl[l+1]
+                    end
                 end
+                𝓕ₑ[gf] += scale * s.σy * mass_E * g
             end
         end
     end
@@ -1343,120 +1310,4 @@ function kalbach_angular_moment(l::Int, a::Float64, r::Float64)
         end
     end
     return a * i / sinh(a) * (iseven(l) ? 1.0 : r)
-end
-
-"""
-    cm_recoil_energy(E_in::Float64, A_projectile::Int, A_target::Int, A_product::Int)
-
-Gives the energy a product of mass number `A_product` gains from the motion of the centre
-of mass, when a projectile of mass number `A_projectile` and energy `E_in` strikes a target
-of mass number `A_target`. It is the energy the product would have in the laboratory were
-it emitted at rest in the centre of mass.
-
-# Input Argument(s)
-- `E_in::Float64` : incident energy in the laboratory.
-- `A_projectile::Int` : mass number of the projectile.
-- `A_target::Int` : mass number of the target.
-- `A_product::Int` : mass number of the emitted particle.
-
-# Output Argument(s)
-- `E_shift::Float64` : recoil energy, in the unit of `E_in`.
-
-# Reference(s)
-- MacFarlane et al. (2021), The NJOY Nuclear Data Processing System, centre-of-mass to
-  laboratory transformation of continuum distributions.
-"""
-function cm_recoil_energy(E_in::Float64, A_projectile::Int, A_target::Int, A_product::Int)
-    return E_in * A_projectile * A_product / (A_projectile + A_target)^2
-end
-
-"""
-    cm_to_lab(E_cm::Float64, mu_cm::Float64, E_shift::Float64)
-
-Carries an emitted particle from the centre of mass to the laboratory, by composing its
-velocity there with the velocity of the centre of mass itself.
-
-The composition is the non-relativistic one, which the small speed of the centre of mass
-justifies: a 100 MeV proton drives it at β = 0.036 on carbon and 0.002 on lead.
-
-# Input Argument(s)
-- `E_cm::Float64` : emission energy in the centre of mass.
-- `mu_cm::Float64` : cosine of the emission angle in the centre of mass.
-- `E_shift::Float64` : recoil energy of the centre of mass, from `cm_recoil_energy`.
-
-# Output Argument(s)
-- `E_lab::Float64` : emission energy in the laboratory, in the unit of `E_cm`.
-- `mu_lab::Float64` : cosine of the emission angle in the laboratory.
-
-# Reference(s)
-- MacFarlane et al. (2021), The NJOY Nuclear Data Processing System.
-"""
-function cm_to_lab(E_cm::Float64, mu_cm::Float64, E_shift::Float64)
-    E_cm = max(E_cm, 0.0)
-    E_lab = E_cm + E_shift + 2 * sqrt(E_cm * max(E_shift, 0.0)) * mu_cm
-    E_lab <= 0.0 && return 0.0, 1.0
-    mu_lab = (sqrt(E_cm) * mu_cm + sqrt(max(E_shift, 0.0))) / sqrt(E_lab)
-    return E_lab, clamp(mu_lab, -1.0, 1.0)
-end
-
-"""
-    lab_to_cm_energy(E_lab::Float64, mu_cm::Float64, E_shift::Float64,
-    E_cm_lo::Float64, E_cm_hi::Float64)
-
-Inverts `cm_to_lab` in the energy, at a fixed centre-of-mass angle and inside a bracket
-where the transformation is monotone.
-
-The laboratory energy does not grow with the centre-of-mass one at every angle: its
-derivative, 1 + mu sqrt(E_shift/E_cm), turns negative below E_cm = mu^2 E_shift for a
-backward emission, a slow product being carried forward all the same by the motion of the
-centre of mass. The transformation is a quadratic in sqrt(E_cm) and has two roots there,
-of which the one lying inside the bracket is returned.
-
-# Input Argument(s)
-- `E_lab::Float64` : emission energy in the laboratory.
-- `mu_cm::Float64` : cosine of the emission angle in the centre of mass.
-- `E_shift::Float64` : recoil energy of the centre of mass.
-- `E_cm_lo::Float64` : lower end of the bracket, in the centre of mass.
-- `E_cm_hi::Float64` : upper end of the bracket.
-
-# Output Argument(s)
-- `E_cm::Float64` : emission energy in the centre of mass, inside the bracket.
-"""
-function lab_to_cm_energy(E_lab::Float64, mu_cm::Float64, E_shift::Float64,
-        E_cm_lo::Float64, E_cm_hi::Float64)
-    b = sqrt(max(E_shift, 0.0)) * mu_cm
-    disc = b^2 - E_shift + E_lab
-    disc <= 0.0 && return clamp(E_lab, E_cm_lo, E_cm_hi)
-    root = sqrt(disc)
-    best = E_cm_lo
-    dbest = Inf
-    for s in (-b + root, -b - root)
-        s < 0.0 && continue
-        E = s^2
-        d = E < E_cm_lo ? E_cm_lo - E : (E > E_cm_hi ? E - E_cm_hi : 0.0)
-        if d < dbest
-            dbest = d
-            best = clamp(E, E_cm_lo, E_cm_hi)
-        end
-    end
-    return best
-end
-
-"""
-    cm_turning_energy(mu_cm::Float64, E_shift::Float64)
-
-Gives the centre-of-mass energy at which the laboratory energy of a product stops falling
-and starts rising, `mu^2 E_shift` for a backward emission and zero otherwise. Splitting a
-spectrum interval there leaves the transformation monotone on either side.
-
-# Input Argument(s)
-- `mu_cm::Float64` : cosine of the emission angle in the centre of mass.
-- `E_shift::Float64` : recoil energy of the centre of mass.
-
-# Output Argument(s)
-- `E_turn::Float64` : turning energy, zero when the transformation is monotone throughout.
-"""
-function cm_turning_energy(mu_cm::Float64, E_shift::Float64)
-    mu_cm >= 0.0 && return 0.0
-    return mu_cm^2 * E_shift
 end
