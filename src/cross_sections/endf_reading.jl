@@ -798,8 +798,8 @@ Reads an ENDF MF=3 cross-section table for a requested MT reaction.
 - `source::AbstractString="ENDF data"` : source label used in error messages.
 
 # Output Argument(s)
-- `data::Tuple` : target `ZA`, `AWR`, energy grid, cross-section values, and TAB1
-  interpolation metadata.
+- `data::Tuple` : target `ZA`, `AWR`, energy grid, cross-section values, TAB1
+  interpolation metadata, and the mass-difference Q-value `QM` of the reaction [eV].
 
 # Reference(s)
 - ENDF-6 Formats Manual, MF=3 reaction cross sections.
@@ -813,10 +813,10 @@ function read_mf3_mt(lines::Vector{String}, mt::Int; source::AbstractString="END
 
     (ZA,AWR,JP,LCT,NK,zero, mat,mf,mt_check,ns, i, _) = read_CONT(lines, i0)
     validate_section_ids(mat, mf, mt_check, mat, 3, mt, "MF=3 HEAD")
-    (C1,C2,L1,L2,NR,NP,NBT,INT,E,S, mat2,mf2,mt2,ns2, j, _) = read_TAB1(lines, i)
+    (QM,QI,L1,L2,NR,NP,NBT,INT,E,S, mat2,mf2,mt2,ns2, j, _) = read_TAB1(lines, i)
     validate_section_ids(mat2, mf2, mt2, mat, 3, mt, "MF=3 TAB1")
 
-    return (ZA, AWR, E, S, NBT, INT)
+    return (ZA, AWR, E, S, NBT, INT, QM)
 end
 
 """

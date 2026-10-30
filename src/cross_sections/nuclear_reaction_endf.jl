@@ -261,9 +261,177 @@ function nuclear_reaction_endf(db_name::String, isotopes::Vector{Tuple{Int,Int}}
         source = "$(atomic_symbol(Z))-$(A) (Z=$(Z), A=$(A)) of library $(db_name)"
         lines = readlines(endf_path)
         (E, S, NBT, INT) = mf3_nonelastic_table(lines, mt, source)
-        db[(Z, A)] = IsotopeNuclearReactionDB(E, S, NBT, INT)
+        Q = mean_q_value_table(lines, mt, E, ZAP(particle), Z, A, source)
+        db[(Z, A)] = IsotopeNuclearReactionDB(E, S, NBT, INT, Q)
     end
     return NuclearReactionENDFDB(mt, db)
+end
+
+"""
+    nuclide_mass_excess(Z::Int, A::Int, source::AbstractString)
+
+Gives the atomic mass excess of a nuclide, its mass minus A atomic mass units, from
+`reaction_product_mass_dict`.
+
+# Input Argument(s)
+- `Z::Int` : atomic number (0 for the neutron).
+- `A::Int` : mass number.
+- `source::AbstractString` : isotope and library label used in the error message.
+
+# Output Argument(s)
+- `Δ::Float64` : mass excess [eV].
+"""
+function nuclide_mass_excess(Z::Int, A::Int, source::AbstractString)
+    haskey(reaction_product_mass_dict, (Z, A)) ||
+        error("No atomic mass for the nuclide Z=$(Z), A=$(A) produced in $(source).")
+    return (reaction_product_mass_dict[(Z, A)] - A) * AMU_MEV * 1.0e6
+end
+
+"""
+    lumped_reaction_q_value(lines::Vector{String}, ZAP_in::Int, Z_T::Int, A_T::Int,
+    E_grid::Vector{Float64}, source::AbstractString)
+
+Computes the Q-value of the lumped reaction MT=5 at each incident energy of a grid. MT=5
+gathers every channel not given explicitly, and its MF=3 QM is only a placeholder, that of
+the first channel to open. Its MF=6 section, however, gives the yield y_b(E) of every
+product, residual nuclei included, i.e. the mean number of b emitted per reaction. As the
+Q-value of one channel is the mass excess going in minus that coming out, its mean over
+the channels, weighted by their cross-sections, is
+
+    Q(E) = Δ_in + Δ_T − Σ_b y_b(E) Δ_b.
+
+Mass excesses are used rather than masses because the yields do not conserve the nucleon
+number exactly (TENDL2023 lacks 4-11 nucleons per reaction above 50 MeV from Ir to Bi and
+for Hf-180): with masses, each missing nucleon would weigh about 931 MeV in Q, whereas
+with mass excesses a missing product only takes its own mass excess with it. From Po on,
+and for Os-192, the yields leave out most of the products, the fission fragments among
+them, and the Q-value is not reliable. Ground-state masses are used, so
+the excitation energy of a residual in an isomeric state is counted as released.
+
+# Input Argument(s)
+- `lines::Vector{String}` : ENDF file lines.
+- `ZAP_in::Int` : ENDF identifier of the incident particle.
+- `Z_T::Int` : atomic number of the target.
+- `A_T::Int` : mass number of the target.
+- `E_grid::Vector{Float64}` : incident energies [eV].
+- `source::AbstractString` : isotope and library label used in the messages.
+
+# Output Argument(s)
+- `Q::Vector{Float64}` : Q-value of MT=5 at each energy of `E_grid` [eV].
+
+# Reference(s)
+- ENDF-6 Formats Manual, MF=6 product yields.
+- Wang et al. (2021), The AME 2020 atomic mass evaluation (II), Chinese Physics C 45.
+"""
+function lumped_reaction_q_value(lines::Vector{String}, ZAP_in::Int, Z_T::Int, A_T::Int,
+                                 E_grid::Vector{Float64}, source::AbstractString)
+    5 in list_mf_mts(lines, 6) ||
+        error("MF=6 MT=5 not found in $(source): the products of MT=5, hence its Q-value, are unknown.")
+    Δ_in = nuclide_mass_excess(ZAP_in ÷ 1000, ZAP_in % 1000, source) + nuclide_mass_excess(Z_T, A_T, source)
+    Q = fill(Δ_in, length(E_grid))
+    for product in read_mf6_mt(lines, 5; source=source)
+        ZAP_b = round(Int, product.ZAP)
+        (ZAP_b == 0 || isempty(product.Eint)) && continue # photons have no rest mass
+        Δ_b = nuclide_mass_excess(ZAP_b ÷ 1000, ZAP_b % 1000, source)
+        for (k, E) in enumerate(E_grid)
+            E < product.Eint[1] && continue # no yield below its first energy
+            Q[k] -= interp_TAB1(E, product.Eint, product.yi, Int[], Int[]) * Δ_b
+        end
+    end
+    return Q
+end
+
+"""
+    mean_q_value_table(lines::Vector{String}, mt::Int, E_grid::Vector{Float64},
+    ZAP_in::Int, Z_T::Int, A_T::Int, source::AbstractString)
+
+Tabulates the Q-value of the reaction the nuclear-reaction cross-section removes, averaged
+over its channels with their cross-sections as weights,
+
+    Q(E) = Σ_MT σ_MT(E) Q_MT(E) / Σ_MT σ_MT(E).
+
+The channels are the requested MT, or for the non-elastic total (MT=3) the non-elastic
+channels that sum to it (`nonelastic_partial_mts`), whether or not MT=3 is tabulated. The
+Q-value of each is its MF=3 QM, except for MT=5, whose QM is a placeholder and whose
+Q-value is computed from its products (`lumped_reaction_q_value`).
+
+# Input Argument(s)
+- `lines::Vector{String}` : ENDF file lines.
+- `mt::Int` : MT number of the nuclear-reaction cross-section.
+- `E_grid::Vector{Float64}` : incident energies of that cross-section [eV].
+- `ZAP_in::Int` : ENDF identifier of the incident particle.
+- `Z_T::Int` : atomic number of the target.
+- `A_T::Int` : mass number of the target.
+- `source::AbstractString` : isotope and library label used in the messages.
+
+# Output Argument(s)
+- `Q::Vector{Float64}` : mean Q-value at each energy of `E_grid` [eV], zero where no
+  channel is open.
+"""
+function mean_q_value_table(lines::Vector{String}, mt::Int, E_grid::Vector{Float64},
+                            ZAP_in::Int, Z_T::Int, A_T::Int, source::AbstractString)
+    σQ = zeros(length(E_grid))
+    σ = zeros(length(E_grid))
+    isnothing(find_first_mf(lines, 3)) && return σQ
+    mts = mt == 3 ? nonelastic_partial_mts(list_mf_mts(lines, 3)) : [mt]
+    for mt_c in mts
+        (_ZA, _AWR, E_c, S_c, NBT_c, INT_c, QM_c) = read_mf3_mt(lines, mt_c; source=source)
+        isempty(E_c) && continue
+        Q_c = mt_c == 5 ? lumped_reaction_q_value(lines, ZAP_in, Z_T, A_T, E_grid, source) :
+                          fill(QM_c, length(E_grid))
+        for (k, E) in enumerate(E_grid)
+            E < E_c[1] && continue # below the channel threshold
+            σ_c = interp_TAB1(E, E_c, S_c, NBT_c, INT_c)
+            σQ[k] += σ_c * Q_c[k]
+            σ[k] += σ_c
+        end
+    end
+    return [σ[k] > 0 ? σQ[k] / σ[k] : 0.0 for k in eachindex(σ)]
+end
+
+"""
+    nuclear_reaction_q_value(interaction::Nuclear_Reaction, Ei::Float64, Z::Int64,
+    particle::Particle, A::Union{Nothing,Vector{Int64}},
+    atpercentA::Union{Nothing,Vector{Float64}})
+
+Gives the energy a nuclear reaction on an element turns into mass, minus its Q-value,
+averaged over the isotopes of the element with their nuclear-reaction cross-sections as
+weights. It is the mass energy variation of the absorption of the incoming particle: the
+energy deposited by the reaction is the incident energy minus this value, minus the energy
+the secondary particles carry away.
+
+# Input Argument(s)
+- `interaction::Nuclear_Reaction` : nuclear reaction structure.
+- `Ei::Float64` : incoming particle energy [in mₑc²].
+- `Z::Int64` : atomic number of the element.
+- `particle::Particle` : incoming particle.
+- `A::Union{Nothing,Vector{Int64}}` : isotope mass numbers of the element, or `nothing`
+  for its natural composition.
+- `atpercentA::Union{Nothing,Vector{Float64}}` : isotope atomic fractions, or `nothing`.
+
+# Output Argument(s)
+- `ΔQ::Float64` : minus the mean Q-value [in mₑc²], zero below every threshold.
+"""
+function nuclear_reaction_q_value(interaction::Nuclear_Reaction, Ei::Float64, Z::Int64,
+                                  particle::Particle, A::Union{Nothing,Vector{Int64}},
+                                  atpercentA::Union{Nothing,Vector{Float64}})
+    if isnothing(A) || isnothing(atpercentA)
+        pairs = isotopic_composition(Z)
+        A = [p[1] for p in pairs]
+        atpercentA = [p[2] for p in pairs]
+    end
+    db = interaction.get_endf_db()[get_type(particle)]
+    E_eV = Ei * M_E_C2_MEV * 1.0e6 # mₑc² -> MeV -> eV (ENDF native unit)
+
+    σQ = 0.0
+    σ = 0.0
+    for (Ai, atai) in zip(A, atpercentA)
+        iso = db.isotopes[(Z, Ai)]
+        σ_i = atai * interp_TAB1(E_eV, iso.E, iso.S, iso.NBT, iso.INT)
+        σQ += σ_i * interp_linear(iso.E, iso.Q, E_eV)
+        σ += σ_i
+    end
+    return σ > 0 ? -σQ / σ / (M_E_C2_MEV * 1.0e6) : 0.0
 end
 
 # ZAP → (charge Z_b, rest mass in MeV/c²)

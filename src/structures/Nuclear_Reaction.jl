@@ -9,12 +9,15 @@ Stores the ENDF MF=3 total cross-section curve for one target isotope and one re
 - `S::Vector{Float64}` : tabulated cross-section [barn].
 - `NBT::Vector{Int}` : interpolation-region breakpoints.
 - `INT::Vector{Int}` : interpolation laws.
+- `Q::Vector{Float64}` : Q-value of the reaction at each energy of `E`, averaged over its
+  channels with their cross-sections as weights [eV].
 """
 struct IsotopeNuclearReactionDB
     E::Vector{Float64}
     S::Vector{Float64}
     NBT::Vector{Int}
     INT::Vector{Int}
+    Q::Vector{Float64}
 end
 
 """
@@ -101,7 +104,18 @@ and optionally MF=6 (product energy distributions).
 
 Two interaction modes are supported via `interaction_types`:
 - `"A"` (absorption): reads MF=3/MT=`mt` → contributes to Σt and Σa. Represents
-  complete removal of the incoming proton by all non-elastic processes.
+  complete removal of the incoming proton by all non-elastic processes. The energy it
+  deposits is E_in + Q, Q being the Q-value of the reaction averaged over its channels
+  with their cross-sections as weights: the MF=3 QM of each exclusive channel, and for
+  the lumped reaction MT=5, whose QM is only a placeholder, the value given by the yields
+  of all its MF=6 products and the AME2020 mass excesses. In TENDL2023 these yields
+  conserve the nucleon number to about 0.2 nucleon for the light and medium elements
+  between 20 and 150 MeV, which leaves an error below 0.1 MeV on the Q-value. Some heavy
+  targets lack part of their residual nuclei: from Ir to Bi (Z = 77-83) and Hf-180, 4-11
+  nucleons per reaction above 50 MeV, about 1 MeV of error. From Po (Z = 84) on, and for
+  Os-192, the yields leave out most of the products, the fission fragments among them
+  (the library has no MT=18), and the Q-value is not reliable: for U-238 it misses the
+  energy released by fission.
 - `"P"` (equivalent-proton production): reads MF=3 per charged-particle channel and
   MF=6 Kalbach-Mann distributions → contributes to Σsl and Σsₑ. Secondary charged
   particles (p, d, t, He3, α) from the reactions selected by `production_mts` are converted

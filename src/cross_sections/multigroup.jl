@@ -111,14 +111,25 @@ for gi in range(1,Ngi)
         # Absorption and total cross sections
         if type ∈ ["S","A"] && scattering_model != "FP"
             Σtᵢ = 0.0
+            ΣtΔQᵢ = 0.0
             for i in range(1,Nz)
                 Ai = isnothing(A) ? nothing : A[i]
                 atpercentAi = isnothing(atpercentA) ? nothing : atpercentA[i]
-                Σtᵢ += w[ni]/2 * tcs_dispatch(interaction,Ei,Z[i],Ec,i,incoming_particle,E_in[end],E_out,Ai,atpercentAi) * atz[i] * N_density
+                σᵢ = w[ni]/2 * tcs_dispatch(interaction,Ei,Z[i],Ec,i,incoming_particle,E_in[end],E_out,Ai,atpercentAi) * atz[i] * N_density
+                Σtᵢ += σᵢ
+                # Reaction Q-value, which depends on the incident energy and on the element
+                if interaction isa Nuclear_Reaction
+                    ΣtΔQᵢ += σᵢ * get_mass_energy_variation(interaction,type,false,Ei,Z[i],incoming_particle,Ai,atpercentAi)
+                end
+            end
+            if interaction isa Nuclear_Reaction
+                ΔQᵢ = Σtᵢ > 0 ? ΣtΔQᵢ/Σtᵢ : 0.0
+            else
+                ΔQᵢ = ΔQ
             end
             if is_dirac Σtᵢ /= ΔEi end
             Σt[gi] += Σtᵢ
-            Σtₑ[gi] += Σtᵢ * (Ei-ΔQ)
+            Σtₑ[gi] += Σtᵢ * (Ei-ΔQᵢ)
             Σaᵢ = Σtᵢ - w[ni]/2 * sum(𝓕[:,1]) * N_density
             if Σaᵢ > 0
                 Σa[gi] += Σaᵢ
