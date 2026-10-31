@@ -298,14 +298,15 @@ product, residual nuclei included, i.e. the mean number of b emitted per reactio
 Q-value of one channel is the mass excess going in minus that coming out, its mean over
 the channels, weighted by their cross-sections, is
 
-    Q(E) = Δ_in + Δ_T − s(E) Σ_b y_b(E) Δ_b,   s(E) = (A_in + A_T) / Σ_b y_b(E) A_b.
+    Q(E) = Δ_in + Δ_T − Σ_b y_b(E) Δ_b.
 
-The yields are averages over the reactions and do not conserve the nucleon number exactly
-(TENDL2023 lacks 4-11 nucleons per reaction above 50 MeV from Ir to Bi and for Hf-180, and
-most of them from Po on); the factor s rescales them so that the products of a reaction
-carry the nucleons of the incident particle and the target, the reactions whose products
-are not listed being taken to produce, on average, those that are. Ground-state masses are
-used, so the excitation energy of a residual in an isomeric state is counted as released.
+Mass excesses are used rather than masses because the yields do not conserve the nucleon
+number exactly (TENDL2023 lacks 4-11 nucleons per reaction above 50 MeV from Ir to Bi and
+for Hf-180): with masses, each missing nucleon would weigh about 931 MeV in Q, whereas
+with mass excesses a missing product only takes its own mass excess with it. From Po on,
+and for Os-192, the yields leave out most of the products, the fission fragments among
+them, and the Q-value is not reliable. Ground-state masses are used, so
+the excitation energy of a residual in an isomeric state is counted as released.
 
 # Input Argument(s)
 - `lines::Vector{String}` : ENDF file lines.
@@ -327,21 +328,17 @@ function lumped_reaction_q_value(lines::Vector{String}, ZAP_in::Int, Z_T::Int, A
     5 in list_mf_mts(lines, 6) ||
         error("MF=6 MT=5 not found in $(source): the products of MT=5, hence its Q-value, are unknown.")
     Δ_in = nuclide_mass_excess(ZAP_in ÷ 1000, ZAP_in % 1000, source) + nuclide_mass_excess(Z_T, A_T, source)
-    A_in = ZAP_in % 1000 + A_T
-    yΔ = zeros(length(E_grid)) # Σ_b y_b Δ_b
-    yA = zeros(length(E_grid)) # Σ_b y_b A_b
+    Q = fill(Δ_in, length(E_grid))
     for product in read_mf6_mt(lines, 5; source=source)
         ZAP_b = round(Int, product.ZAP)
         (ZAP_b == 0 || isempty(product.Eint)) && continue # photons have no rest mass
         Δ_b = nuclide_mass_excess(ZAP_b ÷ 1000, ZAP_b % 1000, source)
         for (k, E) in enumerate(E_grid)
             E < product.Eint[1] && continue # no yield below its first energy
-            y = interp_TAB1(E, product.Eint, product.yi, Int[], Int[])
-            yΔ[k] += y * Δ_b
-            yA[k] += y * (ZAP_b % 1000)
+            Q[k] -= interp_TAB1(E, product.Eint, product.yi, Int[], Int[]) * Δ_b
         end
     end
-    return [yA[k] > 0 ? Δ_in - A_in / yA[k] * yΔ[k] : Δ_in for k in eachindex(E_grid)]
+    return Q
 end
 
 """

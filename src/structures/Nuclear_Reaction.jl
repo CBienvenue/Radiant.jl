@@ -108,12 +108,14 @@ Two interaction modes are supported via `interaction_types`:
   deposits is E_in + Q, Q being the Q-value of the reaction averaged over its channels
   with their cross-sections as weights: the MF=3 QM of each exclusive channel, and for
   the lumped reaction MT=5, whose QM is only a placeholder, the value given by the yields
-  of all its MF=6 products and the AME2020 mass excesses, the yields being rescaled at
-  each energy so that the products carry the nucleons of the proton and the target. In
-  TENDL2023 the rescaling is within 1% for the light and medium elements between 20 and
-  150 MeV; it reaches 3-5% from Ir to Bi and for Hf-180, and more from Po (Z = 84) on and
-  for Os-192, whose yields leave out most of the products. The library has no fission
-  channel (MT=18), so the energy released by fission is not part of the Q-value.
+  of all its MF=6 products and the AME2020 mass excesses. In TENDL2023 these yields
+  conserve the nucleon number to about 0.2 nucleon for the light and medium elements
+  between 20 and 150 MeV, which leaves an error below 0.1 MeV on the Q-value. Some heavy
+  targets lack part of their residual nuclei: from Ir to Bi (Z = 77-83) and Hf-180, 4-11
+  nucleons per reaction above 50 MeV, about 1 MeV of error. From Po (Z = 84) on, and for
+  Os-192, the yields leave out most of the products, the fission fragments among them
+  (the library has no MT=18), and the Q-value is not reliable: for U-238 it misses the
+  energy released by fission.
 - `"P"` (equivalent-proton production): reads MF=3 per charged-particle channel and
   MF=6 Kalbach-Mann distributions → contributes to Σsl and Σsₑ. Secondary charged
   particles (p, d, t, He3, α) from the reactions selected by `production_mts` are converted
