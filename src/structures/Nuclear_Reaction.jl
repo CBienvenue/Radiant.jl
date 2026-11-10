@@ -10,7 +10,11 @@ Stores the ENDF MF=3 total cross-section curve for one target isotope and one re
 - `NBT::Vector{Int}` : interpolation-region breakpoints.
 - `INT::Vector{Int}` : interpolation laws.
 - `Q::Vector{Float64}` : Q-value of the reaction at each energy of `E`, averaged over its
-  channels with their cross-sections as weights [eV].
+  channels with their cross-sections as weights [eV]. Kept for diagnostics.
+- `K::Vector{Float64}` : energy one reaction gives its products and leaves in the medium at
+  each energy of `E`, by the deposition mode and the fission model, averaged over the
+  channels [eV] (see `deposited_energy_table`).
+- `E_ν::Vector{Float64}` : part of `K` carried by the neutrons and photons [eV].
 """
 struct IsotopeNuclearReactionDB
     E::Vector{Float64}
@@ -18,6 +22,8 @@ struct IsotopeNuclearReactionDB
     NBT::Vector{Int}
     INT::Vector{Int}
     Q::Vector{Float64}
+    K::Vector{Float64}
+    E_ν::Vector{Float64}
 end
 
 """
@@ -65,20 +71,33 @@ channel (one MT reaction, one product ZAP) at one target isotope.
 - `INT_xs::Vector{Int}` : interpolation laws for MF=3.
 - `yield_E::Vector{Float64}` : MF=6 yield TAB1 incident-energy grid [eV].
 - `yield_y::Vector{Float64}` : MF=6 yield (number of this product per reaction).
-- `kalbach::Union{KalbachMannTable,Nothing}` : Kalbach-Mann energy distribution (LAW=1
-  LANG=2), or `nothing` when the product distribution is not given as Kalbach-Mann.
+- `yield_NBT::Vector{Int}` : interpolation-region boundaries of the yield.
+- `yield_INT::Vector{Int}` : interpolation laws of the yield (JENDL gives histograms, 1).
+- `kalbach::Union{KalbachMannTable,Nothing}` : outgoing-energy distribution integrated over
+  the angles, with the Kalbach-Mann precompound fraction for LAW=1 LANG=2, or `nothing`
+  when the product has no usable distribution.
+- `frame::Symbol` : `:cm` when the distribution is given in the centre of mass, `:lab` in
+  the laboratory (LAW=7, and LAW=1 with LCT=1).
+- `mu_nodes::Vector{Float64}` : laboratory cosines of a LAW=7 distribution, empty otherwise.
+- `mu_tables::Vector{KalbachMannTable}` : for each of these cosines, the distribution in
+  the outgoing energy f(μ,E′) at every incident energy, of integral the angular density.
 """
 struct IsotopeProductionChannelDB
-    mt      :: Int
-    ZAP     :: Int
-    AWP     :: Float64
-    E_xs    :: Vector{Float64}
-    S_xs    :: Vector{Float64}
-    NBT_xs  :: Vector{Int}
-    INT_xs  :: Vector{Int}
-    yield_E :: Vector{Float64}
-    yield_y :: Vector{Float64}
-    kalbach :: Union{KalbachMannTable, Nothing}
+    mt        :: Int
+    ZAP       :: Int
+    AWP       :: Float64
+    E_xs      :: Vector{Float64}
+    S_xs      :: Vector{Float64}
+    NBT_xs    :: Vector{Int}
+    INT_xs    :: Vector{Int}
+    yield_E   :: Vector{Float64}
+    yield_y   :: Vector{Float64}
+    yield_NBT :: Vector{Int}
+    yield_INT :: Vector{Int}
+    kalbach   :: Union{KalbachMannTable, Nothing}
+    frame     :: Symbol
+    mu_nodes  :: Vector{Float64}
+    mu_tables :: Vector{KalbachMannTable}
 end
 
 """
@@ -97,6 +116,23 @@ struct NuclearReactionENDFDB
 end
 
 """
+    DEFAULT_FISSION
+
+Default fission model of `Nuclear_Reaction`: no fission treatment (`budget = "none"`), and,
+when one is asked for, the Viola fragment energy, MT=18 keeping its own Q-value, the
+estimate from Ta (Z = 73) on, capped by the Prokofiev systematics up to Bi (Z = 83).
+"""
+const DEFAULT_FISSION = (budget="none", energy="Viola", is_mt18_energy_ow=false, Z_min=73,
+                         is_systematics_cap=true, Z_systematics_max=83)
+
+"""
+    FISSION_BUDGETS
+
+Sources of the fission cross-section accepted by `set_fission`.
+"""
+const FISSION_BUDGETS = ("none", "mt18", "gap", "mt5_deficit", "auto")
+
+"""
     Nuclear_Reaction
 
 Structure for multigroup nuclear-reaction cross-sections read from ENDF MF=3 (total XS)
@@ -105,17 +141,9 @@ and optionally MF=6 (product energy distributions).
 Two interaction modes are supported via `interaction_types`:
 - `"A"` (absorption): reads MF=3/MT=`mt` → contributes to Σt and Σa. Represents
   complete removal of the incoming proton by all non-elastic processes. The energy it
-  deposits is E_in + Q, Q being the Q-value of the reaction averaged over its channels
-  with their cross-sections as weights: the MF=3 QM of each exclusive channel, and for
-  the lumped reaction MT=5, whose QM is only a placeholder, the value given by the yields
-  of all its MF=6 products and the AME2020 mass excesses. In TENDL2023 these yields
-  conserve the nucleon number to about 0.2 nucleon for the light and medium elements
-  between 20 and 150 MeV, which leaves an error below 0.1 MeV on the Q-value. Some heavy
-  targets lack part of their residual nuclei: from Ir to Bi (Z = 77-83) and Hf-180, 4-11
-  nucleons per reaction above 50 MeV, about 1 MeV of error. From Po (Z = 84) on, and for
-  Os-192, the yields leave out most of the products, the fission fragments among them
-  (the library has no MT=18), and the Q-value is not reliable: for U-238 it misses the
-  energy released by fission.
+  leaves is set by the deposition mode (`set_deposition_mode`) and the fission model
+  (`set_fission`), less the energy of the neutrons and photons when they escape; see
+  `nuclear_reaction_deposited_energy`.
 - `"P"` (equivalent-proton production): reads MF=3 per charged-particle channel and
   MF=6 Kalbach-Mann distributions → contributes to Σsl and Σsₑ. Secondary charged
   particles (p, d, t, He3, α) from the reactions selected by `production_mts` are converted
@@ -144,6 +172,9 @@ Two interaction modes are supported via `interaction_types`:
   reactions are taken to leave the control volume. They are transported by nothing, so
   their energy is deposited where the reaction happened by default; set to `true`, that
   energy is removed from the local deposition instead.
+- `deposition_mode::String = "products"` : how the energy a reaction leaves is computed,
+  `"products"`, `"Q"` or `"Q0"` (see `set_deposition_mode`).
+- `fission::NamedTuple = DEFAULT_FISSION` : fission model (see `set_fission`).
 
 # Reference(s)
 - Salvat & Quesada (2020), NIMB 475, 49–62.
@@ -171,6 +202,8 @@ mutable struct Nuclear_Reaction <: Interaction
     production_db::Dict{Type,Dict{Tuple{Int,Int},Vector{IsotopeProductionChannelDB}}}
     production_eq_cache::Dict{UInt64,Tuple{Vector{Float64},Vector{Float64},Vector{Float64}}}
     production_range_cache::Dict{UInt64,Tuple{Vector{Float64},Vector{Float64}}}
+    deposition_mode::String
+    fission::NamedTuple
 
     # Constructor(s)
     function Nuclear_Reaction()
@@ -195,6 +228,8 @@ mutable struct Nuclear_Reaction <: Interaction
         this.production_db = Dict{Type,Dict{Tuple{Int,Int},Vector{IsotopeProductionChannelDB}}}()
         this.production_eq_cache = Dict{UInt64,Tuple{Vector{Float64},Vector{Float64},Vector{Float64}}}()
         this.production_range_cache = Dict{UInt64,Tuple{Vector{Float64},Vector{Float64}}}()
+        this.deposition_mode = "products"
+        this.fission = DEFAULT_FISSION
         return this
     end
 end
@@ -427,7 +462,10 @@ function initialize(this::Nuclear_Reaction, particles, isotopes::Vector{Tuple{In
             if !haskey(endf_db, ptype)
                 endf_db[ptype] = nuclear_reaction_endf(
                     this.get_library(), isotopes, particle, this.get_mt();
-                    data_root=this.get_data_path())
+                    data_root=this.get_data_path(),
+                    deposition_mode=this.get_deposition_mode(),
+                    fission=this.get_fission(),
+                    light_cross_term=this.get_angular_distribution() == "true-angular")
             end
             if needs_production && !haskey(this.production_db, ptype)
                 this.production_db[ptype] = nuclear_production_endf(
@@ -540,8 +578,10 @@ more on the heavy elements than on the light ones. Set to `true`, that energy is
 from the energy-deposition cross-section, which amounts to assuming they escape without
 interacting.
 
-The option acts through the `"P"` production feed, so it requires that type to be active;
-with `["A"]` alone no feed is computed and nothing is removed.
+The option acts in the absorption type `"A"`, through the energy the reaction leaves
+(`nuclear_reaction_deposited_energy`), so it works with or without the production type
+`"P"`. The energy of the fission neutrons and photons, Q_sym − TKE for the Viola model of
+`set_fission`, is removed with it.
 
 # Input Argument(s)
 - `this::Nuclear_Reaction` : nuclear reaction structure.
@@ -627,6 +667,8 @@ function set_angular_distribution(this::Nuclear_Reaction, angular_distribution::
               "isotropic_lab, isotropic_CM or true-angular.")
     end
     this.angular_distribution = angular_distribution
+    # The mean laboratory energy of the light products in the energy balance follows it
+    this.endf_db = Dict{Type,NuclearReactionENDFDB}()
 end
 
 """
@@ -643,4 +685,149 @@ Get how the equivalent protons are emitted.
 """
 function get_angular_distribution(this::Nuclear_Reaction)
     return this.angular_distribution
+end
+
+"""
+    set_deposition_mode(this::Nuclear_Reaction, deposition_mode::String)
+
+Set how the energy a nuclear reaction leaves where it happens is computed. Each channel
+gives its products an energy K:
+- `"products"` (default): the exclusive channels E + QM, their Q-value being exact; the
+  lumped reaction MT=5 the sum of the mean laboratory energies of its listed products,
+  y_b⟨E_b⟩ from their MF=6 distributions, its Q-value depending on an incomplete or
+  defective product list. Once the equivalent protons and the escaping neutrals are taken
+  out, MT=5 leaves its heavy residuals (A > 4), plus its neutrons and photons when they do
+  not escape. A product the file gives no distribution for (LAW=0) leaves nothing.
+- `"Q"`: E + Q, the Q-value of each channel, MT=5 included, its Q-value coming from the
+  yields of its products and the AME2020 mass excesses (unlisted products count as Δ = 0).
+- `"Q0"`: E, every Q-value set to zero.
+
+With `"A"` alone K is deposited in full, less the neutrons and photons when they escape;
+with `"A"` and `"P"` the equivalent protons then carry the energy of the light charged
+products away.
+
+# Input Argument(s)
+- `this::Nuclear_Reaction` : nuclear reaction structure.
+- `deposition_mode::String` : `"products"`, `"Q"` or `"Q0"`.
+
+# Output Argument(s)
+N/A
+
+# Examples
+```jldoctest
+julia> nr = Nuclear_Reaction()
+julia> nr.set_deposition_mode("products")
+```
+"""
+function set_deposition_mode(this::Nuclear_Reaction, deposition_mode::String)
+    if deposition_mode ∉ ("products", "Q", "Q0")
+        error("Unknown deposition mode: $(deposition_mode). It should be products, Q or Q0.")
+    end
+    this.deposition_mode = deposition_mode
+    this.endf_db = Dict{Type,NuclearReactionENDFDB}()
+end
+
+"""
+    get_deposition_mode(this::Nuclear_Reaction)
+
+Get how the energy a nuclear reaction leaves is computed.
+
+# Input Argument(s)
+- `this::Nuclear_Reaction` : nuclear reaction structure.
+
+# Output Argument(s)
+- `deposition_mode::String` : `"products"`, `"Q"` or `"Q0"`.
+"""
+function get_deposition_mode(this::Nuclear_Reaction)
+    return this.deposition_mode
+end
+
+"""
+    set_fission(this::Nuclear_Reaction, budget::String="none"; kwargs...)
+
+Set the fission model, as one named tuple whose fields left out keep their default
+(`DEFAULT_FISSION`).
+
+- `budget`, where the fission cross-section comes from:
+  - `"none"` (default): no fission treatment. MT=18, when a file has it, stays in the
+    cross-section, the proton being removed either way, and its energy is computed as that
+    of MT=5, its QM being nominal: in `"products"` the energies of its listed products (no
+    fragments in any library, so no fission energy), in `"Q"` E + QM, in `"Q0"` E.
+  - `"mt18"`: fission only where the file has MT=18.
+  - `"auto"`: per isotope, MT=18 when the file has it, and nothing else; otherwise the
+    unassigned gap σ₃ − Σ partials where it is positive, plus the MT=5 events without
+    products, σ₅·min(−ΔA₅/(A+1), 1 − Σy_res). TENDL-2019 needs both (U-238 at 100 MeV:
+    0.96 + 0.54 b), TENDL-2023 has the gap below the MT=5 threshold and the deficit above.
+  - `"gap"`, `"mt5_deficit"`: `"auto"` with only one of the two estimates.
+- `energy`: what a fission event leaves, `"Viola"` (default) or a number Q_F [MeV]. Viola:
+  the fragments' kinetic energy TKE = 0.1189 Z_C²/A_C^(1/3) + 7.3 MeV, and Q_sym − TKE for
+  the fission neutrons and photons, Q_sym being the Q-value of a symmetric split (AME2020
+  masses), so that the event leaves Q_sym when the neutrals stay and TKE when they escape.
+  A number: the event leaves Q_F, whatever the escape. In both cases the incident energy
+  is not given to the event, only the centre-of-mass motion E·A_in/A_C its fragments
+  carry: the compound nucleus sheds E before the split, and that emission is listed with
+  the MT=5 products (TENDL; JENDL, MF=1 MT=451).
+- `is_mt18_energy_ow` (default false): whether `energy` also replaces the QM of the MT=18
+  events. If false, MT=18 leaves QM₁₈ + E·A_in/A_C, without the incident energy either,
+  less what its listed products carry away.
+- `Z_min` (default 73): the estimates apply from this target atomic number on.
+- `is_systematics_cap` (default true): whether the estimated fission cross-section is
+  limited by the Prokofiev systematics (`prokofiev_pf`), the gap first, then the events
+  without products. It only lowers the library's budget, σ_f = min(budget, σ_sys), and
+  never raises it.
+- `Z_systematics_max` (default 83): the largest target atomic number capped; above it the
+  estimate is the whole budget. Raising it to 89 caps Po to Ac with the bridged systematics.
+
+# Input Argument(s)
+- `this::Nuclear_Reaction` : nuclear reaction structure.
+- `budget::String` : `"none"`, `"mt18"`, `"gap"`, `"mt5_deficit"` or `"auto"`.
+- `kwargs...` : `energy`, `is_mt18_energy_ow`, `Z_min`, `is_systematics_cap`,
+  `Z_systematics_max`.
+
+# Output Argument(s)
+N/A
+
+# Examples
+```jldoctest
+julia> nr = Nuclear_Reaction()
+julia> nr.set_fission("auto")                          # Viola, cap up to Bi
+julia> nr.set_fission("auto"; energy=200.0, Z_systematics_max=89)
+```
+
+# Reference(s)
+- Prokofiev (2001), NIM A 463, 557.
+- Viola, Kwiatkowski & Walker (1985), Phys. Rev. C 31, 1550.
+"""
+function set_fission(this::Nuclear_Reaction, budget::String="none"; kwargs...)
+    budget ∈ FISSION_BUDGETS ||
+        error("Unknown fission budget: $(budget). It should be one of $(join(FISSION_BUDGETS, ", ")).")
+    for k in keys(kwargs)
+        (k ∈ keys(DEFAULT_FISSION) && k != :budget) ||
+            error("Unknown fission keyword: $(k). It should be one of energy, " *
+                  "is_mt18_energy_ow, Z_min, is_systematics_cap, Z_systematics_max.")
+    end
+    f = merge(DEFAULT_FISSION, (budget=budget,), NamedTuple(kwargs))
+    f = merge(f, (energy = f.energy isa Real ? Float64(f.energy) : String(f.energy),))
+    (f.energy == "Viola" || (f.energy isa Float64 && f.energy >= 0.0)) ||
+        error("The fission energy should be \"Viola\" or a number of MeV ≥ 0, got $(f.energy).")
+    f.Z_min <= f.Z_systematics_max + 1 ||
+        error("Z_min ($(f.Z_min)) should not exceed Z_systematics_max + 1 ($(f.Z_systematics_max + 1)).")
+    this.fission = f
+    this.endf_db = Dict{Type,NuclearReactionENDFDB}()
+end
+
+"""
+    get_fission(this::Nuclear_Reaction)
+
+Get the fission model.
+
+# Input Argument(s)
+- `this::Nuclear_Reaction` : nuclear reaction structure.
+
+# Output Argument(s)
+- `fission::NamedTuple` : `(budget, energy, is_mt18_energy_ow, Z_min, is_systematics_cap,
+  Z_systematics_max)`.
+"""
+function get_fission(this::Nuclear_Reaction)
+    return this.fission
 end

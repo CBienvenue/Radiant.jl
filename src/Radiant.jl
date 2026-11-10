@@ -64,7 +64,9 @@ module Radiant
         "endf_reading.jl",
         "reaction_kinematics.jl",
         "elastic_scattering_endf.jl",
-        "nuclear_reaction_endf.jl"
+        "product_energies.jl",
+        "nuclear_reaction_endf.jl",
+        "fission.jl"
     ]
     radiant_src["particle_transport/"] = [
         "geometry.jl",

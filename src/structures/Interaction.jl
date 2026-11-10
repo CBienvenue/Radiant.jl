@@ -75,31 +75,21 @@ function get_types(interaction::Interaction,particle_in::Type,particle_out::Type
 end
 
 """
-    get_mass_energy_variation(interaction::Interaction,type::String,is_production::Bool,
-    Ei::Union{Nothing,Float64}=nothing,Z::Int64=0,particle::Union{Nothing,Particle}=nothing,
-    A::Union{Nothing,Vector{Int64}}=nothing,atpercentA::Union{Nothing,Vector{Float64}}=nothing)
+    get_mass_energy_variation(interaction::Interaction,type::String,is_production::Bool)
 
-Get the mass energy variation in the interaction. For a nuclear reaction it is the energy
-the reaction turns into mass, i.e. minus its Q-value, which depends on the incident energy
-and on the target: it is given only when `Ei` is, and is zero otherwise.
+Get the mass energy variation in the interaction. A nuclear reaction gives none here: the
+energy it leaves follows its deposition mode, through `nuclear_reaction_deposited_energy`.
 
 # Input Argument(s)
 - `interaction::Interaction` : interaction.
 - `type::String` : type of interaction.
 - `is_production::Bool` : is the mass energy variation comes from production interaction.
-- `Ei::Union{Nothing,Float64}` : incoming particle energy [in mₑc²], for nuclear reactions.
-- `Z::Int64` : atomic number of the target element, for nuclear reactions.
-- `particle::Union{Nothing,Particle}` : incoming particle, for nuclear reactions.
-- `A::Union{Nothing,Vector{Int64}}` : isotope mass numbers of the element, for nuclear
-  reactions.
-- `atpercentA::Union{Nothing,Vector{Float64}}` : isotope atomic fractions of the element,
-  for nuclear reactions.
 
 # Output Argument(s)
 - `ΔQ::Float64` : mass energy variation [in mₑc²].
 
 """
-function get_mass_energy_variation(interaction::Interaction,type::String,is_production::Bool,Ei::Union{Nothing,Float64}=nothing,Z::Int64=0,particle::Union{Nothing,Particle}=nothing,A::Union{Nothing,Vector{Int64}}=nothing,atpercentA::Union{Nothing,Vector{Float64}}=nothing)
+function get_mass_energy_variation(interaction::Interaction,type::String,is_production::Bool)
     if typeof(interaction) == Pair_Production && ~is_production
         return 2.0 # One electron and one positron are created
     elseif typeof(interaction) == Annihilation
@@ -112,9 +102,6 @@ function get_mass_energy_variation(interaction::Interaction,type::String,is_prod
         else
             return 0.0
         end
-    elseif typeof(interaction) == Nuclear_Reaction
-        # Only the absorption of the incoming particle ("A") calls it with an energy
-        return isnothing(Ei) ? 0.0 : nuclear_reaction_q_value(interaction,Ei,Z,particle,A,atpercentA)
     else
         return 0.0 # No particle are created nor annihilated
     end

@@ -30,7 +30,8 @@ Produce the multigroup macroscopic cross sections.
 - `Σsl::Array{Float64,3}`: Legendre moments of the differential cross section [in cm⁻¹].
 - `Σt::Vector{Float64}`: total cross sections [in cm⁻¹].
 - `Σa::Vector{Float64}`: absorption cross sections [in cm⁻¹].
-- `Σe::Vector{Float64}`: energy deposition cross sections [in MeV × cm⁻¹].
+- `Σe::Vector{Float64}`: energy deposition cross sections [in MeV × cm⁻¹], for nuclear
+  reactions by `set_deposition_mode`.
 - `Σc::Vector{Float64}`: charge deposition cross sections [in cm⁻¹].
 - `Sb::Vector{Float64}`: stopping power at boundaries [MeV × cm⁻¹].
 - `S::Vector{Float64}`: stopping power [MeV × cm⁻¹].
@@ -111,25 +112,21 @@ for gi in range(1,Ngi)
         # Absorption and total cross sections
         if type ∈ ["S","A"] && scattering_model != "FP"
             Σtᵢ = 0.0
-            ΣtΔQᵢ = 0.0
+            Σtₑᵢ = 0.0
             for i in range(1,Nz)
                 Ai = isnothing(A) ? nothing : A[i]
                 atpercentAi = isnothing(atpercentA) ? nothing : atpercentA[i]
                 σᵢ = w[ni]/2 * tcs_dispatch(interaction,Ei,Z[i],Ec,i,incoming_particle,E_in[end],E_out,Ai,atpercentAi) * atz[i] * N_density
                 Σtᵢ += σᵢ
-                # Reaction Q-value, which depends on the incident energy and on the element
                 if interaction isa Nuclear_Reaction
-                    ΣtΔQᵢ += σᵢ * get_mass_energy_variation(interaction,type,false,Ei,Z[i],incoming_particle,Ai,atpercentAi)
+                    Σtₑᵢ += σᵢ * nuclear_reaction_deposited_energy(interaction,Ei,Z[i],incoming_particle,Ai,atpercentAi)
+                else
+                    Σtₑᵢ += σᵢ * (Ei-ΔQ)
                 end
             end
-            if interaction isa Nuclear_Reaction
-                ΔQᵢ = Σtᵢ > 0 ? ΣtΔQᵢ/Σtᵢ : 0.0
-            else
-                ΔQᵢ = ΔQ
-            end
-            if is_dirac Σtᵢ /= ΔEi end
+            if is_dirac Σtᵢ /= ΔEi; Σtₑᵢ /= ΔEi end
             Σt[gi] += Σtᵢ
-            Σtₑ[gi] += Σtᵢ * (Ei-ΔQᵢ)
+            Σtₑ[gi] += Σtₑᵢ
             Σaᵢ = Σtᵢ - w[ni]/2 * sum(𝓕[:,1]) * N_density
             if Σaᵢ > 0
                 Σa[gi] += Σaᵢ
@@ -165,7 +162,9 @@ for gi in range(1,Ngi)
         end
     end
 
-    # Energy deposition cross sections
+    # Energy deposition cross sections. For a nuclear reaction Σtₑ holds the energy given to
+    # the products (Nuclear_Reaction deposition mode) and Σsₑ, from its "P" pass, the energy
+    # the equivalent protons carry, so that MT=5 leaves its heavy residuals (+ n, γ) locally.
     Σe[gi] = Σtₑ[gi] - sum(Σsₑ[gi,:]) + S[gi]
 
     # Charge deposition cross sections

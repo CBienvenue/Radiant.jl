@@ -302,15 +302,6 @@ for i in range(1,Nz)
         channels = interaction.production_db[ptype][(Z[i], Ai)]
         isempty(channels) && continue
 
-        # Energy leaving with the neutrons and the photons, which nothing transports. It
-        # is added to the energy-weighted feed without any matching entry in 𝓕, so that
-        # Σe = Σtₑ - ΣΣsₑ loses it while no particle is put in a group for it. Σsₑ enters
-        # the balance only through its sum over the outgoing groups, so the group it is
-        # filed under is immaterial; it goes in the first one.
-        if interaction.get_is_neutral_escape()
-            𝓕ₑ[1] += neutral_energy_release(channels, E_in) * atz[i] * atai
-        end
-
         # An emission isotropic in the laboratory is integrated exactly in the cosine
         if interaction.get_angular_distribution() == "isotropic_lab"
             isotropic_lab_feed!(𝓕, 𝓕ₑ, interaction, channels, E_in, Ai, Z, ωz, ρ,

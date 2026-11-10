@@ -236,12 +236,21 @@ from each isotope's ENDF file. When the non-elastic total (MT=3) is requested bu
 tabulated, it is rebuilt from the partial channels, or set to zero when the evaluation
 carries no non-elastic data; both cases are reported for the isotope concerned.
 
+It also tabulates, on the same grid, the mean Q-value of the reaction (for diagnostics) and
+the energy one reaction leaves with its products, with the part carried by the neutrons and
+photons, from `deposited_energy_table`.
+
 # Input Argument(s)
 - `db_name::String` : ENDF database directory name.
 - `isotopes::Vector{Tuple{Int,Int}}` : list of `(Z, A)` target isotopes.
 - `particle::Particle` : incident particle type.
 - `mt::Int` : ENDF reaction number (MT) to read from MF=3.
 - `data_root::Union{Nothing,String}` : optional root directory containing ENDF databases.
+- `deposition_mode::String` : `"products"`, `"Q"` or `"Q0"` (see `set_deposition_mode`).
+- `fission::NamedTuple` : fission model (see `set_fission`).
+- `light_cross_term::Bool` : whether the Kalbach-Mann anisotropy of the light charged
+  products enters their mean laboratory energy, as it does in the `"true-angular"`
+  equivalent-proton feed.
 
 # Output Argument(s)
 - `db::NuclearReactionENDFDB` : nuclear-reaction ENDF database for the requested particle
@@ -250,7 +259,9 @@ carries no non-elastic data; both cases are reported for the isotope concerned.
 # Reference(s)
 - ENDF-6 Formats Manual, MF=3 reaction cross-sections.
 """
-function nuclear_reaction_endf(db_name::String, isotopes::Vector{Tuple{Int,Int}}, particle::Particle, mt::Int; data_root::Union{Nothing,String}=nothing)
+function nuclear_reaction_endf(db_name::String, isotopes::Vector{Tuple{Int,Int}}, particle::Particle, mt::Int;
+        data_root::Union{Nothing,String}=nothing, deposition_mode::String="products",
+        fission::NamedTuple=DEFAULT_FISSION, light_cross_term::Bool=false)
     root = isnothing(data_root) ? normpath(joinpath(@__DIR__, "..", "..", "data")) : data_root
     db = Dict{Tuple{Int,Int},IsotopeNuclearReactionDB}()
     for (Z, A) in isotopes
@@ -261,8 +272,11 @@ function nuclear_reaction_endf(db_name::String, isotopes::Vector{Tuple{Int,Int}}
         source = "$(atomic_symbol(Z))-$(A) (Z=$(Z), A=$(A)) of library $(db_name)"
         lines = readlines(endf_path)
         (E, S, NBT, INT) = mf3_nonelastic_table(lines, mt, source)
-        Q = mean_q_value_table(lines, mt, E, ZAP(particle), Z, A, source)
-        db[(Z, A)] = IsotopeNuclearReactionDB(E, S, NBT, INT, Q)
+        Q = deposition_mode == "Q" ? mean_q_value_table(lines, mt, E, ZAP(particle), Z, A, source) :
+                                     zeros(length(E))
+        (K, E_ν) = deposited_energy_table(lines, mt, E, ZAP(particle), Z, A, source;
+                       mode=deposition_mode, fission=fission, light_cross_term=light_cross_term)
+        db[(Z, A)] = IsotopeNuclearReactionDB(E, S, NBT, INT, Q, K, E_ν)
     end
     return NuclearReactionENDFDB(mt, db)
 end
@@ -271,20 +285,23 @@ end
     nuclide_mass_excess(Z::Int, A::Int, source::AbstractString)
 
 Gives the atomic mass excess of a nuclide, its mass minus A atomic mass units, from
-`reaction_product_mass_dict`.
+`reaction_product_mass_dict` (AME2020). A nuclide the table does not list, such as the
+neutron-rich residuals JENDL-5 gives for the actinides (Tl-219 from U-238), takes the
+liquid-drop value (`liquid_drop_mass_excess`), with a warning.
 
 # Input Argument(s)
 - `Z::Int` : atomic number (0 for the neutron).
 - `A::Int` : mass number.
-- `source::AbstractString` : isotope and library label used in the error message.
+- `source::AbstractString` : isotope and library label used in the warning.
 
 # Output Argument(s)
 - `Δ::Float64` : mass excess [eV].
 """
 function nuclide_mass_excess(Z::Int, A::Int, source::AbstractString)
-    haskey(reaction_product_mass_dict, (Z, A)) ||
-        error("No atomic mass for the nuclide Z=$(Z), A=$(A) produced in $(source).")
-    return (reaction_product_mass_dict[(Z, A)] - A) * AMU_MEV * 1.0e6
+    haskey(reaction_product_mass_dict, (Z, A)) &&
+        return (reaction_product_mass_dict[(Z, A)] - A) * AMU_MEV * 1.0e6
+    @warn "No AME2020 mass for the nuclide Z=$(Z), A=$(A) produced in $(source): the liquid-drop mass is used." maxlog=20
+    return liquid_drop_mass_excess(Z, A) * 1.0e6
 end
 
 """
@@ -335,7 +352,7 @@ function lumped_reaction_q_value(lines::Vector{String}, ZAP_in::Int, Z_T::Int, A
         Δ_b = nuclide_mass_excess(ZAP_b ÷ 1000, ZAP_b % 1000, source)
         for (k, E) in enumerate(E_grid)
             E < product.Eint[1] && continue # no yield below its first energy
-            Q[k] -= interp_TAB1(E, product.Eint, product.yi, Int[], Int[]) * Δ_b
+            Q[k] -= interp_TAB1(E, product.Eint, product.yi, product.yi_NBT, product.yi_INT) * Δ_b
         end
     end
     return Q
@@ -434,6 +451,353 @@ function nuclear_reaction_q_value(interaction::Nuclear_Reaction, Ei::Float64, Z:
     return σ > 0 ? -σQ / σ / (M_E_C2_MEV * 1.0e6) : 0.0
 end
 
+"""
+    section_products(lines::Vector{String}, mt::Int, ZA::Float64, AWR::Float64,
+    QI::Float64, ZAP_in::Int, light_cross_term::Bool, source::AbstractString)
+
+Gives the products of an MF=6 section with their yields and mean laboratory energies
+(`mf6_product_mean_energies`), or `nothing` when the file has no such section or it cannot
+be read, with a warning in the latter case.
+
+# Input Argument(s)
+- `lines::Vector{String}` : ENDF file lines.
+- `mt::Int` : MT number of the section.
+- `ZA::Float64`, `AWR::Float64` : target identifier and mass, from MF=3.
+- `QI::Float64` : reaction Q-value [eV], from MF=3.
+- `ZAP_in::Int` : ENDF identifier of the incident particle.
+- `light_cross_term::Bool` : see `mf6_product_mean_energies`.
+- `source::AbstractString` : isotope and library label used in the messages.
+
+# Output Argument(s)
+- `products::Union{Nothing,Vector{ProductMeanEnergy}}` : products of the section.
+"""
+function section_products(lines::Vector{String}, mt::Int, ZA::Float64, AWR::Float64,
+        QI::Float64, ZAP_in::Int, light_cross_term::Bool, source::AbstractString)
+    i_mf6 = find_first_mf(lines, 6)
+    (isnothing(i_mf6) || isnothing(find_section_start(lines, 6, mt; start_i=i_mf6))) && return nothing
+    AWI = ZAP_in == 1001 ? 0.99862 : product_mass_number(ZAP_in) * 1.0
+    try
+        return mf6_product_mean_energies(read_mf6_mt(lines, mt; source=source), ZA, AWR, QI;
+                                         AWI=AWI, ZAP_in=ZAP_in, light_cross_term=light_cross_term)
+    catch e
+        @warn "MF=6 MT=$(mt) of $(source) could not be read: $(first(sprint(showerror, e), 200)). " *
+              "Its products are left out of the energy balance."
+        return nothing
+    end
+end
+
+"""
+    product_sums(products::Vector{ProductMeanEnergy}, E::Float64)
+
+Gives, at one incident energy, what the products of one reaction carry per reaction: the
+energy of all of them, that of the neutrons and photons, and the yields of the products
+heavier than α with and without a known distribution, their nucleon number and charge.
+
+# Input Argument(s)
+- `products::Vector{ProductMeanEnergy}` : products of the section.
+- `E::Float64` : incident energy [eV].
+
+# Output Argument(s)
+- `s::NamedTuple` : `(P, N, y_heavy, y_heavy_unknown, yA, yZ, y_half)` with `P` and `N`
+  in eV, `yA` and `yZ` the nucleon number and charge of all massive products, and `y_half`
+  filled by the caller (see `deposited_energy_table`).
+"""
+function product_sums(products::Vector{ProductMeanEnergy}, E::Float64)
+    P = 0.0; N = 0.0; y_heavy = 0.0; y_heavy_unknown = 0.0; yA = 0.0; yZ = 0.0
+    for p in products
+        y = product_yield(p, E)
+        y > 0.0 || continue
+        e = y * product_mean_energy_at(p, E)
+        P += e
+        p.ZAP ∈ (0, 1) && (N += e)
+        p.ZAP == 0 && continue
+        A_b = product_mass_number(p.ZAP); Z_b = p.ZAP == 1 ? 0 : p.ZAP ÷ 1000
+        yA += y * A_b; yZ += y * Z_b
+        if A_b > 4
+            y_heavy += y
+            p.known || (y_heavy_unknown += y)
+        end
+    end
+    return (P=P, N=N, y_heavy=y_heavy, y_heavy_unknown=y_heavy_unknown, yA=yA, yZ=yZ)
+end
+
+"""
+    deposited_energy_table(lines::Vector{String}, mt::Int, E_grid::Vector{Float64},
+    ZAP_in::Int, Z_T::Int, A_T::Int, source::AbstractString; mode::String="products",
+    fission::NamedTuple=DEFAULT_FISSION, light_cross_term::Bool=false)
+
+Tabulates the energy one reaction gives its products, averaged over its channels with
+their cross-sections as weights, K(E) = Σ_c σ_c K_c / Σ_c σ_c, and the part of it the
+neutrons and photons carry, E_ν(E). The channels are the requested MT, or for the
+non-elastic total (MT=3) the non-elastic channels that sum to it (`nonelastic_partial_mts`).
+
+Energy of one channel, by the deposition mode:
+- exclusive channel c: E + QM_c, its Q-value being exact (E for `"Q0"`);
+- lumped reaction MT=5: `"products"`, the sum over its listed products of y_b⟨E_b⟩, their
+  mean laboratory energies (`mf6_product_mean_energies`); `"Q"`, E + Q₅ from the yields and
+  the AME2020 mass excesses (`lumped_reaction_q_value`); `"Q0"`, E;
+- MT=18 with the fission budget `"none"`: as MT=5, its QM being nominal; otherwise
+  QM₁₈ + E·A_in/A_C, or the fission energy below when `is_mt18_energy_ow`.
+
+Fission estimate, for the budgets `"gap"`, `"mt5_deficit"` and `"auto"`, from Z ≥ `Z_min` and
+only when the file has no MT=18 (except in `"Q0"`, which has none):
+1. the unassigned gap σ₃ − Σ partials, where it is positive (`"gap"`, `"auto"`);
+2. the MT=5 events without products, σ₅·min(−ΔA₅/(A+1), 1 − y_ev), y_ev being the residuals
+   heavier than α plus half the listed fragments per reaction (`"mt5_deficit"`, `"auto"`);
+3. with the systematics cap, up to `Z_systematics_max`, both are limited by the Prokofiev
+   cross-section (`prokofiev_pf`) less the listed fragments, the gap first: the systematics
+   only lowers the library's budget, σ_f = min(budget, σ_sys), and never raises it.
+A fission event, estimated or of MT=18, is not given the incident energy E: E heats the
+compound nucleus, which sheds it before the split, and that emission is listed with the
+MT=5 products (TENDL, and JENDL whose MT=5 yields are the production cross-sections,
+pre-fission emission included, MF=1 MT=451). The event keeps the centre-of-mass motion
+E·A_in/A_C, which its fragments carry, and the energy of the split: Viola, the Q-value
+Q_sym of the symmetric split (AME2020), of which Q_sym − TKE to the neutrons and photons,
+so that TKE + E·A_in/A_C stays when they escape; a number Q_F, Q_F, all local. The fission
+events of MT=5 have no products, so its listed products belong to its other events: in
+`"products"` their energy is kept whole; in `"Q"` the mean Q of those events is
+(σ₅Q₅ − σf₅Δ_in)/(σ₅ − σf₅), as in the framework of the library comparison. The average is
+taken over Σ partials + σf_gap.
+
+Where no channel is open, K = E and E_ν = 0.
+
+# Input Argument(s)
+- `lines::Vector{String}` : ENDF file lines.
+- `mt::Int` : MT number of the nuclear-reaction cross-section.
+- `E_grid::Vector{Float64}` : incident energies of that cross-section [eV].
+- `ZAP_in::Int` : ENDF identifier of the incident particle.
+- `Z_T::Int`, `A_T::Int` : atomic and mass numbers of the target.
+- `source::AbstractString` : isotope and library label used in the messages.
+- `mode::String` : `"products"`, `"Q"` or `"Q0"`.
+- `fission::NamedTuple` : fission model (see `set_fission`).
+- `light_cross_term::Bool` : see `mf6_product_mean_energies`.
+
+# Output Argument(s)
+- `K::Vector{Float64}` : energy given to the products per reaction at each energy [eV].
+- `E_ν::Vector{Float64}` : part of it carried by the neutrons and photons [eV].
+
+# Reference(s)
+- ENDF-6 Formats Manual, MF=3 and MF=6.
+- MacFarlane et al. (2021), The NJOY Nuclear Data Processing System, HEATR.
+- Prokofiev (2001), NIM A 463, 557.
+- Viola, Kwiatkowski & Walker (1985), Phys. Rev. C 31, 1550.
+"""
+function deposited_energy_table(lines::Vector{String}, mt::Int, E_grid::Vector{Float64},
+        ZAP_in::Int, Z_T::Int, A_T::Int, source::AbstractString; mode::String="products",
+        fission::NamedTuple=DEFAULT_FISSION, light_cross_term::Bool=false)
+
+    nE = length(E_grid)
+    K = copy(E_grid); E_ν = zeros(nE)
+    isnothing(find_first_mf(lines, 3)) && return K, E_ν
+    mts = mt == 3 ? nonelastic_partial_mts(list_mf_mts(lines, 3)) : [mt]
+    isempty(mts) && return K, E_ν
+    Z_in, A_in = ZAP_in ÷ 1000, ZAP_in % 1000
+    A_C = A_T + A_in
+    has18 = 18 in mts
+    budget = fission.budget
+    is_estimate = mode != "Q0" && budget ∈ ("gap", "mt5_deficit", "auto") && !has18 &&
+                  Z_T >= fission.Z_min
+
+    # Energy of a fission event (estimated, or MT=18) and its neutral part [eV]. The incident
+    # energy is not given to it: it heats the compound nucleus, which sheds it before the
+    # split, and that emission is listed with the MT=5 products (TENDL; JENDL books its
+    # pre-fission production there, MF=1 MT=451). The event keeps the energy of the split
+    # and the centre-of-mass motion E·A_in/A_C, which the fragments carry.
+    E_cm(E) = E * A_in / A_C
+    Q_sym = fission_available_energy(Z_T, A_T, 0.0; Z_in=Z_in, A_in=A_in) * 1e6
+    TKE = viola_tke(Z_T + Z_in, A_C) * 1e6
+    function fission_energy(E)
+        fission.energy == "Viola" && return Q_sym + E_cm(E), max(Q_sym - TKE, 0.0)
+        return fission.energy * 1e6 + E_cm(E), 0.0
+    end
+
+    # MF=3 of every channel, and the MF=6 products of those whose energy needs them
+    num = zeros(nE); den = zeros(nE); num_ν = zeros(nE)
+    σ5 = zeros(nE); P5 = zeros(nE); N5 = zeros(nE); Q5 = zeros(nE)
+    dA5 = zeros(nE); y_ev = zeros(nE); y_fr = zeros(nE)
+    warned_unknown = 0.0; worst_A = 0.0; worst_N = 0.0
+    for mt_c in mts
+        (ZA, AWR, E_c, S_c, NBT_c, INT_c, QM_c, QI_c) = read_mf3_mt(lines, mt_c; source=source)
+        isempty(E_c) && continue
+        prods = section_products(lines, mt_c, ZA, AWR, QI_c, ZAP_in, light_cross_term, source)
+        if mt_c == 5 && mode == "Q"
+            Q5 .= lumped_reaction_q_value(lines, ZAP_in, Z_T, A_T, E_grid, source)
+        end
+        if mt_c == 5 && mode == "products" && isnothing(prods)
+            @warn "MT=5 of $(source) has no readable MF=6 products: its energy is taken as E + Q₅."
+            Q5 .= lumped_reaction_q_value(lines, ZAP_in, Z_T, A_T, E_grid, source)
+        end
+        for (k, E) in enumerate(E_grid)
+            E < E_c[1] && continue # below the channel threshold
+            σ = interp_TAB1(E, E_c, S_c, NBT_c, INT_c)
+            σ > 0.0 || continue
+            den[k] += σ
+            ps = isnothing(prods) ? nothing : product_sums(prods, E)
+            N_c = isnothing(ps) ? 0.0 : ps.N
+            if mt_c == 5
+                σ5[k] = σ
+                P5[k] = isnothing(ps) ? E + Q5[k] : ps.P
+                N5[k] = N_c
+                if !isnothing(ps)
+                    # Nucleon bookkeeping of the listed products, for the fission estimate:
+                    # the products 4 < A_b ≤ 0.75 A_C are fission fragments from Z_min on.
+                    for p in prods
+                        p.ZAP ∈ (0, 1) && continue
+                        y = product_yield(p, E); y > 0.0 || continue
+                        A_b = product_mass_number(p.ZAP)
+                        dA5[k] += y * A_b
+                        frag = Z_T >= fission.Z_min && 4 < A_b <= 0.75 * A_C
+                        frag ? (y_fr[k] += y) : (A_b > 4 && (y_ev[k] += y))
+                    end
+                    for p in prods
+                        p.ZAP == 1 && (dA5[k] += product_yield(p, E))
+                    end
+                    dA5[k] -= A_C
+                    y_ev[k] += y_fr[k] / 2
+                    ps.y_heavy > 0 && (warned_unknown = max(warned_unknown, ps.y_heavy_unknown / ps.y_heavy))
+                    worst_A = max(worst_A, ps.yA / A_C)
+                end
+                continue # MT=5 is assembled below, with the fission estimate
+            end
+            if mt_c == 18 && mode != "Q0"
+                if budget == "none"
+                    K_c = mode == "Q" || isnothing(ps) ? E + QM_c : ps.P
+                    num[k] += σ * K_c; num_ν[k] += σ * N_c
+                elseif fission.is_mt18_energy_ow
+                    K_f, ν_f = fission_energy(E)
+                    num[k] += σ * K_f; num_ν[k] += σ * max(ν_f, N_c)
+                else
+                    num[k] += σ * (QM_c + E_cm(E)); num_ν[k] += σ * N_c
+                end
+                continue
+            end
+            num[k] += σ * (mode == "Q0" ? E : E + QM_c)
+            num_ν[k] += σ * N_c
+        end
+    end
+
+    # Unassigned gap, against the tabulated non-elastic total when there is one
+    σ3 = copy(den)
+    if 3 in list_mf_mts(lines, 3)
+        (_, _, E3, S3, NBT3, INT3) = read_mf3_mt(lines, 3; source=source)
+        σ3 = [E < E3[1] ? 0.0 : interp_TAB1(E, E3, S3, NBT3, INT3) for E in E_grid]
+    end
+
+    Δ_in = mode == "Q" && 5 in mts ? nuclide_mass_excess(Z_in, A_in, source) +
+                                     nuclide_mass_excess(Z_T, A_T, source) : 0.0
+    for (k, E) in enumerate(E_grid)
+        σf_gap = σf5 = 0.0
+        if is_estimate
+            budget ∈ ("gap", "auto") && (σf_gap = max(σ3[k] - den[k], 0.0))
+            if budget ∈ ("mt5_deficit", "auto") && σ5[k] > 0.0
+                σf5 = clamp(-dA5[k] * σ5[k] / A_C, 0.0, σ5[k] * max(1 - y_ev[k], 0.0))
+            end
+            if fission.is_systematics_cap && Z_T <= fission.Z_systematics_max
+                σ_sys = prokofiev_pf(Z_T, A_T, E / 1e6) / 1e3 # mb -> b
+                if !isnan(σ_sys)
+                    σ_sys = max(σ_sys - σ5[k] * y_fr[k] / 2, 0.0)
+                    σf_gap = min(σf_gap, σ_sys)
+                    σf5 = min(σf5, σ_sys - σf_gap)
+                end
+            end
+        end
+
+        # MT=5: its events without fission, then the fission events
+        if σ5[k] > 0.0
+            σ_nf = σ5[k] - σf5
+            if mode == "Q0"
+                num[k] += σ5[k] * E
+            elseif mode == "Q"
+                Q5f = σ_nf > 0.0 ? (σ5[k] * Q5[k] - σf5 * Δ_in) / σ_nf : 0.0
+                num[k] += σ_nf * (E + Q5f)
+            else
+                num[k] += σ5[k] * P5[k]
+            end
+            num_ν[k] += σ5[k] * N5[k]
+        end
+        σ_f = σf_gap + σf5
+        if σ_f > 0.0
+            K_f, ν_f = fission_energy(E)
+            num[k] += σ_f * K_f; num_ν[k] += σ_f * ν_f
+        end
+        d = den[k] + σf_gap
+        if d > 0.0
+            K[k] = num[k] / d
+            E_ν[k] = num_ν[k] / d
+        end
+    end
+
+    warned_unknown > 0.01 &&
+        @warn "MT=5 of $(source): up to $(round(100 * warned_unknown, digits=1))% of the products heavier than α have no energy distribution (LAW=0); they leave no energy in the deposition."
+    worst_A > 1.03 &&
+        @warn "MT=5 of $(source): the listed products hold up to $(round(worst_A, digits=2)) times the nucleons of the compound nucleus; the yields are used as they are."
+    return K, E_ν
+end
+
+"""
+    nuclear_reaction_deposited_energy(interaction::Nuclear_Reaction, Ei::Float64, Z::Int64,
+    particle::Particle, A::Union{Nothing,Vector{Int64}},
+    atpercentA::Union{Nothing,Vector{Float64}})
+
+Gives the energy one nuclear reaction on an element leaves in the absorption type `"A"`,
+averaged over the isotopes of the element with their nuclear-reaction cross-sections as
+weights: the energy it gives its products, K (`deposited_energy_table`), less the part the
+neutrons and photons carry when they are taken to escape (`is_neutral_escape`).
+
+K follows the deposition mode (`set_deposition_mode`) and the fission model (`set_fission`):
+- exclusive channels: E + QM (E for `"Q0"`);
+- the lumped reaction MT=5: the energies of its listed products (`"products"`), E + Q₅ from
+  their masses (`"Q"`), or E (`"Q0"`);
+- fission, without the incident energy (shed before the split, listed with MT=5):
+  Q_sym + E·A_in/A_C (Viola), the fragments' TKE + E·A_in/A_C once the fission neutrons
+  and photons have escaped; Q_F + E·A_in/A_C (a number); MT=18 kept, QM₁₈ + E·A_in/A_C.
+
+With `"A"` alone, this is the local deposition per reaction. With `"A"` and `"P"`, it still
+holds the energy of the light charged products, which the production type then carries
+away through Σsₑ, so that Σe = Σtₑ − ΣΣsₑ is the local deposition: in `"products"` mode
+MT=5 leaves its residuals heavier than α, plus its neutrons and photons when they stay.
+
+# Input Argument(s)
+- `interaction::Nuclear_Reaction` : nuclear reaction structure.
+- `Ei::Float64` : incoming particle energy [in mₑc²].
+- `Z::Int64` : atomic number of the element.
+- `particle::Particle` : incoming particle.
+- `A::Union{Nothing,Vector{Int64}}` : isotope mass numbers of the element, or `nothing`
+  for its natural composition.
+- `atpercentA::Union{Nothing,Vector{Float64}}` : isotope atomic fractions, or `nothing`.
+
+# Output Argument(s)
+- `E_dep::Float64` : energy left per reaction [in mₑc²]; the incident energy where no
+  channel is open.
+"""
+function nuclear_reaction_deposited_energy(interaction::Nuclear_Reaction, Ei::Float64, Z::Int64,
+        particle::Particle, A::Union{Nothing,Vector{Int64}},
+        atpercentA::Union{Nothing,Vector{Float64}})
+    if isnothing(A) || isnothing(atpercentA)
+        pairs = isotopic_composition(Z)
+        A = [p[1] for p in pairs]
+        atpercentA = [p[2] for p in pairs]
+    end
+    db = interaction.get_endf_db()[get_type(particle)]
+    eV_per_mc2 = M_E_C2_MEV * 1.0e6
+    E_eV = Ei * eV_per_mc2 # mₑc² -> MeV -> eV (ENDF native unit)
+    is_escape = interaction.get_is_neutral_escape()
+
+    σK = 0.0
+    σ = 0.0
+    for (Ai, atai) in zip(A, atpercentA)
+        iso = db.isotopes[(Z, Ai)]
+        σ_i = atai * interp_TAB1(E_eV, iso.E, iso.S, iso.NBT, iso.INT)
+        # K − E is interpolated, and held constant outside the grid, as the Q-value would be:
+        # holding K itself would freeze the incident energy below the first tabulated point.
+        K_i = E_eV + interp_linear(iso.E, iso.K, E_eV) - interp_linear(iso.E, iso.E, E_eV)
+        is_escape && (K_i -= interp_linear(iso.E, iso.E_ν, E_eV))
+        σK += σ_i * K_i
+        σ += σ_i
+    end
+    return σ > 0 ? σK / σ / eV_per_mc2 : Ei
+end
+
 # ZAP → (charge Z_b, rest mass in MeV/c²)
 const _PRODUCT_ZM = Dict{Int,Tuple{Int,Float64}}(
     1001 => (1, 938.272),    # proton
@@ -444,15 +808,138 @@ const _PRODUCT_ZM = Dict{Int,Tuple{Int,Float64}}(
 )
 const _CHARGED_ZAPS = Set{Int}([1001, 1002, 1003, 2003, 2004])
 
-"""
-    _NEUTRAL_ZAPS
 
-ENDF product identifiers of the neutral particles a nuclear reaction emits, the photon and
-the neutron. No interaction type transports them; their channels are read so that the
-energy they carry can be removed from the local deposition when it is taken to leave the
-control volume.
 """
-const _NEUTRAL_ZAPS = Set{Int}([0, 1])
+    linear_form(x::Vector{Float64}, f::Vector{Float64}, NBT::Vector{Int}, INT::Vector{Int})
+
+Gives a TAB1 distribution in a form linear between its points, whatever its laws: an
+interval of histogram law (INT=1) holds its value up to a point placed just before its
+upper end, 10⁻⁹ of the interval below it, where the step to the next value begins. Linear
+intervals are kept as they are; the other laws, which the ENDF distributions do not use for
+the outgoing energy, are taken as linear.
+
+# Input Argument(s)
+- `x::Vector{Float64}`, `f::Vector{Float64}` : tabulated distribution.
+- `NBT::Vector{Int}`, `INT::Vector{Int}` : its interpolation regions and laws.
+
+# Output Argument(s)
+- `(x′, f′)::Tuple` : the distribution, linear between the points of x′.
+"""
+function linear_form(x::Vector{Float64}, f::Vector{Float64}, NBT::Vector{Int}, INT::Vector{Int})
+    n = length(x)
+    n < 2 && return copy(x), copy(f)
+    xo = Float64[x[1]]; fo = Float64[f[1]]
+    for j in 1:n-1
+        if select_interpolation(NBT, INT, j) == 1 && x[j+1] > x[j]
+            push!(xo, x[j+1] - 1e-9 * (x[j+1] - x[j])); push!(fo, f[j])
+        end
+        push!(xo, x[j+1]); push!(fo, f[j+1])
+    end
+    return xo, fo
+end
+
+"""
+    trim_zero_tails(x::Vector{Float64}, f::Vector{Float64})
+
+Removes the points of a distribution, linear between its points, that lie beyond its support:
+before the last zero preceding its first non-zero value, and after the first zero following
+its last one. The unit base on which spectra are interpolated between incident energies
+spans the tabulated outgoing energies, so that a table padded with zeros far beyond its
+kinematic limit (JENDL-5 O-16 α at 200 MeV, tabulated up to 250 MeV and zero above 57 MeV)
+would otherwise stretch the spectra it is interpolated with.
+
+# Input Argument(s)
+- `x::Vector{Float64}`, `f::Vector{Float64}` : distribution.
+
+# Output Argument(s)
+- `(x′, f′)::Tuple` : the distribution on its support.
+"""
+function trim_zero_tails(x::Vector{Float64}, f::Vector{Float64})
+    nz = findall(!=(0.0), f)
+    isempty(nz) && return x, f
+    a = max(nz[1] - 1, 1); b = min(nz[end] + 1, length(x))
+    return x[a:b], f[a:b]
+end
+
+"""
+    law7_tables(prod)
+
+Prepares a LAW=7 product for the equivalent-proton feed and for its energy balance. Each
+TAB1 record is first brought to a form linear between its points (`linear_form`), the
+JENDL-5 tables mixing linear and histogram records from one incident energy to the next.
+The cosines of the laboratory distribution are then brought onto one grid, the union over
+the incident energies, the distribution at a cosine between two tabulated ones being their
+linear combination, as the ENDF law between cosines is linear. At each incident energy and
+each cosine of that grid the distribution in the outgoing energy f(μ,E′) is tabulated on the
+union of the outgoing energies of its two bracketing cosines; its integral is the angular
+density at μ. The spectrum integrated over the cosines, g(E′) = ∫f dμ, follows by the
+trapezoidal rule, on the union of the outgoing energies of all the cosines. Every table is
+cut to its support (`trim_zero_tails`), so that the unit-base interpolation between incident
+energies is not stretched by zero padding.
+
+# Input Argument(s)
+- `prod` : LAW=7 product, from `read_mf6_mt`.
+
+# Output Argument(s)
+- `integrated::KalbachMannTable` : g(E′) at every incident energy, of unit integral.
+- `mu_nodes::Vector{Float64}` : laboratory cosines.
+- `mu_tables::Vector{KalbachMannTable}` : f(μ,E′) at every incident energy, one table per
+  cosine.
+
+# Reference(s)
+- ENDF-6 Formats Manual, MF=6, LAW=7 laboratory angle-energy law.
+"""
+function law7_tables(prod)
+    NE = length(prod.law7_E_in)
+    mu_nodes = sort!(unique!(vcat(prod.law7_mu...)))
+    Nμ = length(mu_nodes)
+
+    # Every TAB1 record linear between its points
+    lin = [[linear_form(prod.law7_E_out[k][m], prod.law7_f[k][m], prod.law7_NBT_Ep[k][m],
+                        prod.law7_INT_Ep[k][m]) for m in eachindex(prod.law7_mu[k])] for k in 1:NE]
+
+    E_out_mu = [Vector{Vector{Float64}}(undef, NE) for _ in 1:Nμ]
+    f_mu     = [Vector{Vector{Float64}}(undef, NE) for _ in 1:Nμ]
+    E_out_g  = Vector{Vector{Float64}}(undef, NE)
+    f_g      = Vector{Vector{Float64}}(undef, NE)
+    for k in 1:NE
+        μs = prod.law7_mu[k]
+        for (j, μ) in enumerate(mu_nodes)
+            # Bracketing tabulated cosines and the weight of the upper one
+            m = clamp(searchsortedlast(μs, μ), 1, length(μs))
+            if μ <= μs[1] || length(μs) == 1
+                m_lo = m_hi = 1; t = 0.0
+            elseif μ >= μs[end]
+                m_lo = m_hi = length(μs); t = 0.0
+            else
+                m_lo, m_hi = m, m + 1
+                t = (μ - μs[m_lo]) / (μs[m_hi] - μs[m_lo])
+            end
+            (x_lo, f_lo), (x_hi, f_hi) = lin[k][m_lo], lin[k][m_hi]
+            x = sort!(unique!(vcat(x_lo, x_hi)))
+            f = [(1 - t) * eval_spectrum(x_lo, f_lo, xi, 2) + t * eval_spectrum(x_hi, f_hi, xi, 2) for xi in x]
+            E_out_mu[j][k], f_mu[j][k] = trim_zero_tails(x, f)
+        end
+        # Integral over the cosines, by the trapezoidal rule on the cosine grid
+        x = sort!(unique!(vcat((E_out_mu[j][k] for j in 1:Nμ)...)))
+        g = zeros(length(x))
+        for j in 1:Nμ-1
+            dμ = mu_nodes[j+1] - mu_nodes[j]
+            for (i, xi) in enumerate(x)
+                g[i] += dμ / 2 * (eval_spectrum(E_out_mu[j][k], f_mu[j][k], xi, 2) +
+                                  eval_spectrum(E_out_mu[j+1][k], f_mu[j+1][k], xi, 2))
+            end
+        end
+        E_out_g[k], f_g[k] = trim_zero_tails(x, g)
+    end
+
+    empty_r = [Float64[] for _ in 1:NE]
+    integrated = KalbachMannTable(prod.law7_E_in, prod.law7_NBT_Ei, prod.law7_INT_Ei,
+                                  E_out_g, f_g, empty_r, 2)
+    mu_tables = [KalbachMannTable(prod.law7_E_in, prod.law7_NBT_Ei, prod.law7_INT_Ei,
+                                  E_out_mu[j], f_mu[j], empty_r, 2) for j in 1:Nμ]
+    return integrated, mu_nodes, mu_tables
+end
 
 """
     nuclear_production_endf(db_name::String, isotopes::Vector{Tuple{Int,Int}},
@@ -461,9 +948,12 @@ const _NEUTRAL_ZAPS = Set{Int}([0, 1])
 
 Reads MF=3 cross-sections and MF=6 energy distributions for the production channels of
 each isotope's ENDF file, for the charged particles the equivalent-proton method
-transports and for the neutrons and photons whose energy may have to be removed from the
-local deposition. LAW=1 subsections are retained whatever their representation, the
-outgoing spectrum occupying the same slots for every LANG; other laws are skipped.
+transports. LAW=1 subsections are retained whatever their representation, the outgoing
+spectrum occupying the same slots for every LANG, in the frame the section gives them
+(`LCT`). LAW=7 subsections, the laboratory angle-energy law JENDL gives every light
+product in, are retained as their spectrum integrated over the cosines and as one spectrum
+per cosine (`law7_tables`). Other laws are skipped. The energy of the neutrons and photons
+enters the energy balance of the absorption type instead (`deposited_energy_table`).
 
 When `production_mts` is empty, the channels are chosen per evaluation as the non-elastic
 reactions present in both MF=3 and MF=6, passed through the ENDF sum rules of
@@ -537,21 +1027,30 @@ function nuclear_production_endf(db_name::String, isotopes::Vector{Tuple{Int,Int
 
             for prod in products
                 ZAP_i = round(Int, prod.ZAP)
-                (ZAP_i ∈ _CHARGED_ZAPS || ZAP_i ∈ _NEUTRAL_ZAPS) || continue
-                prod.law1_LANG === nothing && continue
-                isempty(prod.law1_E_in)    && continue
-                isempty(prod.law1_E_out)   && continue
-
-                kalbach = KalbachMannTable(
-                    prod.law1_E_in, prod.law1_NBT_Ei, prod.law1_INT_Ei,
-                    prod.law1_E_out, prod.law1_f, prod.law1_r,
-                    isnothing(prod.law1_LEP) ? 2 : prod.law1_LEP)
+                ZAP_i ∈ _CHARGED_ZAPS || continue
+                if prod.LAW == 1
+                    prod.law1_LANG === nothing && continue
+                    isempty(prod.law1_E_in)    && continue
+                    all(isempty, prod.law1_E_out) && continue
+                    kalbach = KalbachMannTable(
+                        prod.law1_E_in, prod.law1_NBT_Ei, prod.law1_INT_Ei,
+                        prod.law1_E_out, prod.law1_f, prod.law1_r,
+                        isnothing(prod.law1_LEP) ? 2 : prod.law1_LEP)
+                    frame = is_cm_product(prod.LCT, ZAP_i) ? :cm : :lab
+                    mu_nodes = Float64[]; mu_tables = KalbachMannTable[]
+                elseif prod.LAW == 7
+                    isempty(prod.law7_E_in) && continue
+                    kalbach, mu_nodes, mu_tables = law7_tables(prod)
+                    frame = :lab
+                else
+                    continue
+                end
 
                 push!(channels, IsotopeProductionChannelDB(
                     mt, ZAP_i, prod.AWP,
                     E_xs, S_xs, NBT_xs, INT_xs,
-                    prod.Eint, prod.yi,
-                    kalbach))
+                    prod.Eint, prod.yi, collect(Int, prod.yi_NBT), collect(Int, prod.yi_INT),
+                    kalbach, frame, mu_nodes, mu_tables))
             end
         end
 
@@ -963,15 +1462,16 @@ function production_channel_at(interaction::Nuclear_Reaction, channel, E_in::Flo
         Z::Vector{Int64}, ωz::Vector{Float64}, ρ::Float64, state_of_matter::String,
         I_eff::Float64)
 
-    # Only the charged products are transported; the neutrons and the photons are handled
-    # apart, by neutral_energy_release.
+    # Only the charged products are transported; the energy of the neutrons and photons
+    # enters the absorption type, through deposited_energy_table.
     channel.ZAP ∈ _CHARGED_ZAPS || return nothing
     channel.kalbach === nothing && return nothing
 
     σ_ch = interp_TAB1(E_in, channel.E_xs, channel.S_xs, channel.NBT_xs, channel.INT_xs)
     σ_ch <= 0.0 && return nothing
     y_ch = isempty(channel.yield_E) ? 1.0 :
-           interp_TAB1(E_in, channel.yield_E, channel.yield_y, Int[], Int[])
+           E_in < channel.yield_E[1] ? 0.0 :
+           interp_TAB1(E_in, channel.yield_E, channel.yield_y, channel.yield_NBT, channel.yield_INT)
     y_ch <= 0.0 && return nothing
 
     E_cm, f, r = interpolate_spectrum(channel.kalbach, E_in)
@@ -1002,6 +1502,13 @@ by the same rule as the rest. `"true-angular"` weighs the nodes by the Kalbach-M
 distribution and any other choice evenly, the emission being isotropic in the centre of
 mass. `"isotropic_lab"` does not go through here: `isotropic_lab_feed!` integrates the
 cosine exactly.
+
+A product given in the laboratory (LCT=1) has no centre-of-mass motion to add, E_s = 0. A
+LAW=7 product is given as a distribution over the laboratory cosines: its nodes are then the
+tabulated cosines, each with the spectrum f(μ,E′) the file gives there and the trapezoidal
+weight of the cosine, so that the file's own angular distribution is followed, with no
+angular model. `"isotropic_CM"` cannot be built from such a product, which gives no
+centre-of-mass spectrum, and it follows the file's distribution as well.
 
 # Input Argument(s)
 - `interaction::Nuclear_Reaction` : nuclear reaction structure, holding the range cache.
@@ -1038,15 +1545,36 @@ function equivalent_proton_spectra(interaction::Nuclear_Reaction, channels, E_in
         isnothing(c) && continue
         E_cm, f, r = c.E_cm, c.f, c.r
 
-        # Energy the motion of the centre of mass gives the product
+        # A LAW=7 product: one node per tabulated laboratory cosine, with its own spectrum.
+        # The flat angular density of the integration, 1/2, is compensated in the weight.
+        if !isempty(channel.mu_nodes)
+            interaction.get_angular_distribution() == "isotropic_CM" &&
+                @warn "LAW=7 products are given in the laboratory and have no centre-of-mass spectrum: \"isotropic_CM\" follows their tabulated laboratory distribution." maxlog=1
+            μs = channel.mu_nodes
+            for (n, μ) in enumerate(μs)
+                w_trap = ((n < length(μs) ? μs[n+1] - μ : 0.0) + (n > 1 ? μ - μs[n-1] : 0.0)) / 2
+                w_trap <= 0.0 && continue
+                E_node, f_node, _ = interpolate_spectrum(channel.mu_tables[n], E_in)
+                length(E_node) < 2 && continue
+                E_eq = [interp_linear(c.E_b_tbl, c.E_eq_tbl, E / eV_per_mc2) for E in E_node]
+                zero_grid = zeros(length(E_node))
+                push!(spectra, EquivalentProtonSpectrum(E_node, f_node, channel.mu_tables[n].LEP,
+                                E_eq, c.σy, c.E_b_tbl, c.E_eq_tbl, μ, 2 * w_trap, 0.0,
+                                zero_grid, zero_grid))
+            end
+            continue
+        end
+
+        # Energy the motion of the centre of mass gives the product, none when the file
+        # gives it in the laboratory
         A_b = haskey(_KALBACH_PARTICLES, channel.ZAP) ? _KALBACH_PARTICLES[channel.ZAP].A : 1
-        E_shift = cm_recoil_energy(E_in, 1, A_target, A_b)
+        E_shift = channel.frame == :lab ? 0.0 : cm_recoil_energy(E_in, 1, A_target, A_b)
 
         # Kalbach slope and precompound fraction along the spectrum, both independent of
         # the emission cosine. Left at zero, the angular density is flat.
         a_grid = zeros(length(E_cm))
         r_grid = zeros(length(E_cm))
-        if is_kalbach
+        if is_kalbach && channel.frame == :cm
             kc = kalbach_slope_constants(Z_target, A_target, 1001, channel.ZAP)
             for j in eachindex(E_cm)
                 a_grid[j] = kalbach_slope(E_in / 1e6, E_cm[j] / 1e6, kc)
@@ -1271,6 +1799,10 @@ at E′ = (√E_B ± √E_s)². Each spectrum interval is split there and integr
 Gauss-Legendre in E′ between the splits, the spectrum being linear or constant over the
 interval as its law says.
 
+A product given in the laboratory, LCT=1 or LAW=7 (whose spectrum integrated over the
+cosines is used), has no band: its laboratory energy is E′ itself, and each interval is
+integrated over its overlap with every group.
+
 # Input Argument(s)
 - `𝓕::Array{Float64,2}` : feed function to add to [cm²], size (Ng+1, L+1).
 - `𝓕ₑ::Vector{Float64}` : energy-weighted feed function to add to [cm² × mₑc²].
@@ -1315,6 +1847,34 @@ function isotropic_lab_feed!(𝓕::Array{Float64,2}, 𝓕ₑ::Vector{Float64},
 
         # Laboratory energies of the group boundaries for this product [eV], decreasing
         E_lab_bounds = [interp_linear(c.E_eq_tbl, c.E_b_tbl, E) * eV_per_mc2 for E in Eout]
+
+        # A product given in the laboratory: no band, E_lab = E′
+        if channel.frame == :lab
+            for j in 1:length(c.E_cm)-1
+                E_lo, E_hi = c.E_cm[j], c.E_cm[j+1]
+                E_hi <= E_lo && continue
+                f_lo = c.f[j]
+                f_up = c.LEP == 1 ? f_lo : c.f[j+1]
+                (f_lo <= 0.0 && f_up <= 0.0) && continue
+                gf_first = max(searchsortedfirst(E_lab_bounds, E_hi; rev=true) - 1, 1)
+                gf_last  = min(searchsortedfirst(E_lab_bounds, E_lo; rev=true), Ng)
+                for gf in gf_first:gf_last
+                    lo = max(E_lab_bounds[gf+1], E_lo)
+                    hi = min(E_lab_bounds[gf], E_hi)
+                    hi <= lo && continue
+                    h, m = (hi - lo) / 2, (hi + lo) / 2
+                    for q in eachindex(u_E)
+                        E_lab = m + h * u_E[q]
+                        f_q = f_lo + (E_lab - E_lo) / (E_hi - E_lo) * (f_up - f_lo)
+                        E_mc2 = E_lab / eV_per_mc2
+                        W = scale * c.σy * w_E[q] * h * f_q
+                        𝓕[gf,1] += W * E_mc2 / interp_linear(c.E_b_tbl, c.E_eq_tbl, E_mc2)
+                        𝓕ₑ[gf]  += W * E_mc2
+                    end
+                end
+            end
+            continue
+        end
 
         for j in 1:length(c.E_cm)-1
             E_cm_lo, E_cm_hi = c.E_cm[j], c.E_cm[j+1]
@@ -1378,67 +1938,6 @@ function isotropic_lab_feed!(𝓕::Array{Float64,2}, 𝓕ₑ::Vector{Float64},
     end
 
     return nothing
-end
-
-"""
-    neutral_energy_release(channels, E_in::Float64)
-
-Gives the energy the neutrons and photons of a reaction carry away from one isotope, at
-one incident energy, as the sum over their production channels of the channel
-cross-section times the product yield times the mean outgoing energy of its spectrum.
-
-Nothing transports these particles. The quantity is meant to be removed from the local
-energy deposition when they are taken to leave the control volume, which is what the
-`is_neutral_escape` option of `Nuclear_Reaction` asks for; left as it is, their energy
-stays where the reaction happened.
-
-Only the channels whose distribution the reader could keep contribute, so a product given
-under a law other than LAW=1 is missing from the balance.
-
-# Input Argument(s)
-- `channels` : production channels of the isotope.
-- `E_in::Float64` : incident energy [eV].
-
-# Output Argument(s)
-- `energy::Float64` : energy carried away by the neutrons and photons [cm² × mₑc²].
-
-# Reference(s)
-- ENDF-6 Formats Manual, MF=6 product energy distributions.
-"""
-function neutral_energy_release(channels, E_in::Float64)
-
-    eV_per_mc2 = M_E_C2_MEV * 1e6
-    energy = 0.0
-
-    for channel in channels
-        channel.ZAP ∈ _NEUTRAL_ZAPS || continue
-        channel.kalbach === nothing && continue
-
-        σ_ch = interp_TAB1(E_in, channel.E_xs, channel.S_xs, channel.NBT_xs, channel.INT_xs)
-        σ_ch <= 0.0 && continue
-        y_ch = isempty(channel.yield_E) ? 1.0 :
-               interp_TAB1(E_in, channel.yield_E, channel.yield_y, Int[], Int[])
-        y_ch <= 0.0 && continue
-
-        E_out, f = interpolate_spectrum(channel.kalbach, E_in)
-        length(E_out) < 2 && continue
-
-        # Mean outgoing energy, ∫f E dE over the tabulated spectrum and its own law.
-        mean_E = 0.0
-        for j in 1:length(E_out)-1
-            ΔE = E_out[j+1] - E_out[j]
-            ΔE <= 0.0 && continue
-            f_a = f[j]
-            f_b = channel.kalbach.LEP == 1 ? f[j] : f[j+1]
-            df  = f_b - f_a
-            mean_E += ΔE * (f_a * E_out[j] + (f_a * ΔE + df * E_out[j]) / 2 +
-                            df * ΔE / 3)
-        end
-
-        energy += σ_ch * BARN_TO_CM2 * y_ch * mean_E / eV_per_mc2
-    end
-
-    return energy
 end
 
 """
