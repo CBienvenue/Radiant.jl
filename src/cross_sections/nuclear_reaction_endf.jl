@@ -551,9 +551,11 @@ A fission event, estimated or of MT=18, is not given the incident energy E: E he
 compound nucleus, which sheds it before the split, and that emission is listed with the
 MT=5 products (TENDL, and JENDL whose MT=5 yields are the production cross-sections,
 pre-fission emission included, MF=1 MT=451). The event keeps the centre-of-mass motion
-E·A_in/A_C, which its fragments carry, and the energy of the split: Viola, the Q-value
-Q_sym of the symmetric split (AME2020), of which Q_sym − TKE to the neutrons and photons,
-so that TKE + E·A_in/A_C stays when they escape; a number Q_F, Q_F, all local. The fission
+E·A_in/A_C, which its fragments carry, and the energy of the split: Viola, max(Q_sym, TKE),
+Q_sym being the Q-value of the symmetric split (AME2020), of which max(Q_sym − TKE, 0) to
+the neutrons and photons, so that TKE + E·A_in/A_C stays when they escape (where
+Q_sym < TKE, Ta to Po, the nucleus keeps TKE − Q_sym of its excitation to split); a number
+Q_F, Q_F, all local. The fission
 events of MT=5 have no products, so its listed products belong to its other events: in
 `"products"` their energy is kept whole; in `"Q"` the mean Q of those events is
 (σ₅Q₅ − σf₅Δ_in)/(σ₅ − σf₅), as in the framework of the library comparison. The average is
@@ -602,12 +604,14 @@ function deposited_energy_table(lines::Vector{String}, mt::Int, E_grid::Vector{F
     # energy is not given to it: it heats the compound nucleus, which sheds it before the
     # split, and that emission is listed with the MT=5 products (TENDL; JENDL books its
     # pre-fission production there, MF=1 MT=451). The event keeps the energy of the split
-    # and the centre-of-mass motion E·A_in/A_C, which the fragments carry.
+    # and the centre-of-mass motion E·A_in/A_C, which the fragments carry. Where Q_sym < TKE
+    # (Ta to Po), the nucleus must keep TKE − Q_sym of its excitation to split, so the event
+    # leaves at least the fragments' TKE.
     E_cm(E) = E * A_in / A_C
     Q_sym = fission_available_energy(Z_T, A_T, 0.0; Z_in=Z_in, A_in=A_in) * 1e6
     TKE = viola_tke(Z_T + Z_in, A_C) * 1e6
     function fission_energy(E)
-        fission.energy == "Viola" && return Q_sym + E_cm(E), max(Q_sym - TKE, 0.0)
+        fission.energy == "Viola" && return max(Q_sym, TKE) + E_cm(E), max(Q_sym - TKE, 0.0)
         return fission.energy * 1e6 + E_cm(E), 0.0
     end
 
@@ -749,7 +753,7 @@ K follows the deposition mode (`set_deposition_mode`) and the fission model (`se
 - the lumped reaction MT=5: the energies of its listed products (`"products"`), E + Q₅ from
   their masses (`"Q"`), or E (`"Q0"`);
 - fission, without the incident energy (shed before the split, listed with MT=5):
-  Q_sym + E·A_in/A_C (Viola), the fragments' TKE + E·A_in/A_C once the fission neutrons
+  max(Q_sym, TKE) + E·A_in/A_C (Viola), the fragments' TKE + E·A_in/A_C once the fission neutrons
   and photons have escaped; Q_F + E·A_in/A_C (a number); MT=18 kept, QM₁₈ + E·A_in/A_C.
 
 With `"A"` alone, this is the local deposition per reaction. With `"A"` and `"P"`, it still

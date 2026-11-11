@@ -580,7 +580,7 @@ interacting.
 
 The option acts in the absorption type `"A"`, through the energy the reaction leaves
 (`nuclear_reaction_deposited_energy`), so it works with or without the production type
-`"P"`. The energy of the fission neutrons and photons, Q_sym − TKE for the Viola model of
+`"P"`. The energy of the fission neutrons and photons, max(Q_sym − TKE, 0) for the Viola model of
 `set_fission`, is removed with it.
 
 # Input Argument(s)
@@ -763,6 +763,8 @@ Set the fission model, as one named tuple whose fields left out keep their defau
   the fragments' kinetic energy TKE = 0.1189 Z_C²/A_C^(1/3) + 7.3 MeV, and Q_sym − TKE for
   the fission neutrons and photons, Q_sym being the Q-value of a symmetric split (AME2020
   masses), so that the event leaves Q_sym when the neutrals stay and TKE when they escape.
+  Where Q_sym < TKE (Ta to Po), the nucleus must keep TKE − Q_sym of its excitation to
+  split: the event leaves TKE, and no fission neutrons or photons.
   A number: the event leaves Q_F, whatever the escape. In both cases the incident energy
   is not given to the event, only the centre-of-mass motion E·A_in/A_C its fragments
   carry: the compound nucleus sheds E before the split, and that emission is listed with
