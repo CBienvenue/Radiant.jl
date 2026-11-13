@@ -40,12 +40,14 @@ end
 
 """
     endf_path_for_isotope(db_name::String,Z::Int,A::Int,particle::Particle;
-    data_root::Union{Nothing,String}=nothing)
+    data_root::Union{Nothing,String}=nothing, liso::Int=0)
 
 Builds the ENDF file path for a target isotope in a Radiant ENDF database directory. All
 ENDF databases are kept under a common `ENDF/` subdirectory of the data root, with files
 for different incident particles further split into their own subdirectory, named after
-the particle tag.
+the particle tag. A metastable target (MF=1 MT=451 LISO > 0) gets its own file, with the
+suffix `m` for the first isomeric state and `m2`, `m3`, ... for the higher ones (e.g.
+`p_079-Au-197m.endf`), so that it does not replace the ground state.
 
 # Input Argument(s)
 - `db_name::String` : ENDF database directory name.
@@ -54,6 +56,7 @@ the particle tag.
 - `particle::Particle` : incident particle.
 - `data_root::Union{Nothing,String}` : optional root directory containing ENDF databases
   (the `ENDF/` subdirectory is appended to it).
+- `liso::Int` : isomeric state of the target, 0 (default) for the ground state.
 
 # Output Argument(s)
 - `path::String` : expected ENDF file path for isotope `(Z, A)`.
@@ -61,10 +64,12 @@ the particle tag.
 # Reference(s)
 - ENDF database file naming convention used by Radiant.
 """
-function endf_path_for_isotope(db_name::String,Z::Int,A::Int,particle::Particle; data_root::Union{Nothing,String}=nothing)
+function endf_path_for_isotope(db_name::String,Z::Int,A::Int,particle::Particle; data_root::Union{Nothing,String}=nothing, liso::Int=0)
+    liso >= 0 || error("The isomeric state LISO must be ≥ 0 (got $(liso)).")
     root = isnothing(data_root) ? normpath(joinpath(@__DIR__, "..", "..", "data")) : data_root
     symbol = atomic_symbol(Z)
-    filename = @sprintf("p_%03d-%s-%03d.endf", Z, symbol, A)
+    isomer = liso == 0 ? "" : liso == 1 ? "m" : "m$(liso)"
+    filename = @sprintf("p_%03d-%s-%03d%s.endf", Z, symbol, A, isomer)
     return joinpath(root, "ENDF", db_name, get_tag(particle), filename)
 end
 
