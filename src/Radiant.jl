@@ -8,6 +8,7 @@ module Radiant
     using LinearAlgebra
     using JLD2
     using SpecialFunctions
+    using QuadGK: quadgk
 
     #----
     # Include files
@@ -38,6 +39,8 @@ module Radiant
         "transport_correction.jl",
         "angular_fokker_planck_decomposition.jl",
         "bethe.jl",
+        "low_energy_sp.jl",
+        "sp_data.jl",
         "moller.jl",
         "bhabha.jl",
         "kawrakow_correction.jl",
@@ -62,11 +65,14 @@ module Radiant
         "inelastic_collision_heavy_particle.jl",
         "soft_catastrophic_cutoff.jl",
         "endf_reading.jl",
+        "scattering_kinematics.jl",
         "reaction_kinematics.jl",
         "elastic_scattering_endf.jl",
         "product_energies.jl",
         "nuclear_reaction_endf.jl",
-        "fission.jl"
+        "fission.jl",
+        "elastic_scattering_op.jl",
+        "elastic_scattering_g4.jl"
     ]
     radiant_src["particle_transport/"] = [
         "geometry.jl",
@@ -82,6 +88,7 @@ module Radiant
         "fokker_planck_finite_difference_gn.jl",
         "electromagnetic_scattering_matrix.jl",
         "transport.jl",
+        "transport_fast_context.jl",
         "sn_inner_pass.jl",
         "sn_flux.jl",
         "sn_one_speed.jl",
@@ -174,7 +181,6 @@ module Radiant
         "spline.jl",
         "voronoi.jl",
         "newton_bisection.jl",
-        "tanh_sinh_integral.jl",
         "one_space.jl",
         "cache.jl",
         "find_package_root.jl",
