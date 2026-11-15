@@ -1083,6 +1083,8 @@ function _build_proton_range_table(E_min_mc2::Float64, E_max_mc2::Float64, N_pts
 
     E_grid = exp.(range(log(E_min_mc2), log(E_max_mc2), length=N_pts))
     R_grid = zeros(N_pts)
+    atz = atomic_percent_elements(Z, ωz)
+    N_density = nuclei_density(molar_mass(Z, ωz), ρ)
 
     # 8-point Gauss-Legendre for each sub-interval
     u_gl, w_gl = quadrature(8, "gauss-legendre")
@@ -1095,7 +1097,7 @@ function _build_proton_range_table(E_min_mc2::Float64, E_max_mc2::Float64, N_pts
         dR = 0.0
         for n in eachindex(u_gl)
             E_n = mid + half * u_gl[n]
-            S_n = bethe(Z, ωz, ρ, E_n, proton, "fano", state_of_matter, I_eff)
+            S_n = bethe(Z, ωz, atz, ρ, N_density, E_n, proton, "fano", state_of_matter, I_eff)
             S_n > 0.0 && (dR += w_gl[n] * half / S_n)
         end
         R_grid[k] = R_grid[k-1] + dR
