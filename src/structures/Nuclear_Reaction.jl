@@ -163,11 +163,12 @@ Two interaction modes are supported via `interaction_types`:
   products. Empty, the default, lets each evaluation decide: the non-elastic reactions it
   tabulates in both MF=3 and MF=6, reduced by the ENDF sum rules so that no reaction is
   counted twice. A non-empty list overrides that choice.
-- `angular_distribution::String = "isotropic_lab"` : how the equivalent protons are
-  emitted: `"isotropic_lab"`, isotropic in the centre of mass with the laboratory energies
-  kept and only the Legendre moment of order zero filled; `"isotropic_CM"`, isotropic in
-  the centre of mass carried to the laboratory, energies and angles; or `"true-angular"`,
-  the Kalbach-Mann distribution of the product carried to the laboratory.
+- `angular_distribution::String = "true-angular"` : how the equivalent protons are
+  emitted: `"true-angular"`, the default, the Kalbach-Mann distribution of the product
+  carried to the laboratory; `"isotropic_CM"`, isotropic in the centre of mass carried to
+  the laboratory, energies and angles; or `"isotropic_lab"`, isotropic in the centre of
+  mass with the laboratory energies kept and only the Legendre moment of order zero
+  filled.
 - `is_neutral_escape::Bool = false` : whether the neutrons and photons emitted by the
   reactions are taken to leave the control volume. They are transported by nothing, so
   their energy is deposited where the reaction happened by default; set to `true`, that
@@ -224,7 +225,7 @@ mutable struct Nuclear_Reaction <: Interaction
         this.set_endf_db(Dict{Type,NuclearReactionENDFDB}())
         this.set_production_mts(Int[])
         this.set_is_neutral_escape(false)
-        this.set_angular_distribution("isotropic_lab")
+        this.set_angular_distribution("true-angular")
         this.production_db = Dict{Type,Dict{Tuple{Int,Int},Vector{IsotopeProductionChannelDB}}}()
         this.production_eq_cache = Dict{UInt64,Tuple{Vector{Float64},Vector{Float64},Vector{Float64}}}()
         this.production_range_cache = Dict{UInt64,Tuple{Vector{Float64},Vector{Float64}}}()
@@ -628,7 +629,7 @@ Set how the equivalent protons are emitted.
   E_s being the energy the motion of the centre of mass gives the product; the mean grows
   by E_s. The laboratory angles are then discarded and only the Legendre moment of order
   zero is filled. That spread is integrated exactly, without a quadrature over the
-  cosine. The default, and a first approximation only.
+  cosine. A first approximation only, but the fastest to build.
 - `"isotropic_CM"` : as `"isotropic_lab"`, but the laboratory angles are kept, so the
   emission comes out peaked forward by the motion of the centre of mass and every Legendre
   moment is filled. It differs from `"true-angular"` only in the flat angular density.
@@ -637,7 +638,7 @@ Set how the equivalent protons are emitted.
   alone, and the emission is carried from the centre of mass, where the distribution is
   given, to the laboratory, where the transport happens. The energies move with the angles:
   a product emitted backward comes out slower and one emitted forward faster, and the
-  forward-peaked Kalbach-Mann distribution sends more of them forward.
+  forward-peaked Kalbach-Mann distribution sends more of them forward. The default.
 
 The transformation matters most on the light elements, the centre of mass moving faster the
 lighter the target: a 10 MeV alpha emitted sideways in the centre of mass leaves at 26
