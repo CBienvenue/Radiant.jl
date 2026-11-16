@@ -39,18 +39,35 @@ function ZAP(particle::Particle)::Union{Nothing,Int}
 end
 
 """
+    endf_library_directory(db_name::String)
+
+Gives the directory name of an ENDF database: its library name without the slashes, which
+cannot appear in a directory name (e.g. `"ENDF/B-VIII.0"` is kept in `ENDFB-VIII.0/`,
+`"TENDL2023"` in `TENDL2023/`).
+
+# Input Argument(s)
+- `db_name::String` : ENDF library name, as given to `set_library`.
+
+# Output Argument(s)
+- `dir::String` : name of the database directory under `ENDF/`.
+"""
+endf_library_directory(db_name::String) = replace(db_name, "/" => "")
+
+"""
     endf_path_for_isotope(db_name::String,Z::Int,A::Int,particle::Particle;
     data_root::Union{Nothing,String}=nothing, liso::Int=0)
 
 Builds the ENDF file path for a target isotope in a Radiant ENDF database directory. All
-ENDF databases are kept under a common `ENDF/` subdirectory of the data root, with files
+ENDF databases are kept under a common `ENDF/` subdirectory of the data root, in a
+directory named after the library without its slashes (`endf_library_directory`, e.g.
+`ENDF/ENDFB-VIII.0/` for `"ENDF/B-VIII.0"`), with files
 for different incident particles further split into their own subdirectory, named after
 the particle tag. A metastable target (MF=1 MT=451 LISO > 0) gets its own file, with the
 suffix `m` for the first isomeric state and `m2`, `m3`, ... for the higher ones (e.g.
 `p_079-Au-197m.endf`), so that it does not replace the ground state.
 
 # Input Argument(s)
-- `db_name::String` : ENDF database directory name.
+- `db_name::String` : ENDF library name, as given to `set_library` (e.g. `"ENDF/B-VIII.0"`).
 - `Z::Int` : target atomic number.
 - `A::Int` : target mass number.
 - `particle::Particle` : incident particle.
@@ -70,7 +87,7 @@ function endf_path_for_isotope(db_name::String,Z::Int,A::Int,particle::Particle;
     symbol = atomic_symbol(Z)
     isomer = liso == 0 ? "" : liso == 1 ? "m" : "m$(liso)"
     filename = @sprintf("p_%03d-%s-%03d%s.endf", Z, symbol, A, isomer)
-    return joinpath(root, "ENDF", db_name, get_tag(particle), filename)
+    return joinpath(root, "ENDF", endf_library_directory(db_name), get_tag(particle), filename)
 end
 
 """
@@ -266,7 +283,9 @@ end
 """
     parse_endf_line(line::AbstractString)
 
-Parses one ENDF-6 line into six data fields and the MAT/MF/MT/NS identifiers.
+Parses one ENDF-6 line into six data fields and the MAT/MF/MT/NS identifiers. The
+sequence number NS (columns 76-80) is optional, as in ENDF/B-VIII.0, whose lines end at
+column 75: a line of 75 columns or more is accepted, and a missing or blank NS is 0.
 
 # Input Argument(s)
 - `line::AbstractString` : ENDF-6 formatted line.
@@ -279,7 +298,7 @@ Parses one ENDF-6 line into six data fields and the MAT/MF/MT/NS identifiers.
 - ENDF-6 Formats Manual, record layout.
 """
 function parse_endf_line(line::AbstractString)
-    if length(line) < 80
+    if length(line) < 75
         error("Line too short to be ENDF-6: '$line'")
     end
 
@@ -289,7 +308,8 @@ function parse_endf_line(line::AbstractString)
     mat = parse(Int, strip(line[67:70]))
     mf = parse(Int, strip(line[71:72]))
     mt = parse(Int, strip(line[73:75]))
-    ns = parse(Int, strip(line[76:80]))
+    ns_str = length(line) >= 76 ? strip(line[76:min(80, end)]) : ""
+    ns = isempty(ns_str) ? 0 : parse(Int, ns_str)
 
     return (f1,f2,f3,f4,f5,f6, mat,mf,mt,ns)
 end
@@ -482,7 +502,7 @@ Finds the first line of an ENDF section with the requested MF and MT identifiers
 function find_section_start(lines::Vector{String}, mf_target::Int, mt_target::Int; start_i::Int=1)
     for i in start_i:length(lines)
         ln = lines[i]
-        if length(ln) < 80; continue; end
+        if length(ln) < 75; continue; end
         (_,_,_,_,_,_, _, mf, mt, _) = parse_endf_line(ln)
         if mf == mf_target && mt == mt_target
             return i
@@ -505,7 +525,7 @@ Finds the first line in an ENDF file with the requested MF identifier.
 """
 function find_first_mf(lines::Vector{String}, mf_target::Int)
     for (i,ln) in enumerate(lines)
-        if length(ln) < 80; continue; end
+        if length(ln) < 75; continue; end
         (_,_,_,_,_,_, _, mf, _, _) = parse_endf_line(ln)
         if mf == mf_target
             return i
@@ -533,7 +553,7 @@ Lists the MT reaction numbers of the sections present under a requested MF file 
 function list_mf_mts(lines::Vector{String}, mf_target::Int)
     mts = Set{Int}()
     for ln in lines
-        if length(ln) < 80; continue; end
+        if length(ln) < 75; continue; end
         (_,_,_,_,_,_, _, mf, mt, _) = parse_endf_line(ln)
         if mf == mf_target && mt != 0
             push!(mts, mt)

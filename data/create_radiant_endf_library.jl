@@ -7,7 +7,8 @@ MT=451 header (regardless of its extension); files without one are skipped.
 The target isotope and incident particle are read directly from that header
 (no reliance on the source filename), using Radiant's own ENDF line parser.
 Recognized files are copied (not modified) into
-`<target_path>/ENDF/<library_name>/<particle_tag>/`, renamed to match Radiant's ENDF
+`<target_path>/ENDF/<library_dir>/<particle_tag>/`, `<library_dir>` being the library name
+without its slashes (`Radiant.endf_library_directory`), renamed to match Radiant's ENDF
 naming convention (`Radiant.endf_path_for_isotope`). Metastable-target evaluations
 (MT=451 LISO > 0, e.g. TENDL's `p-Au197m.tendl`) get their own name, with the suffix `m`
 for the first isomeric state and `m2`, `m3`, ... above it (`p_079-Au-197m.endf`), so they
@@ -22,8 +23,8 @@ directory (e.g. `set_data_path(target_path)` of `Nuclear_Reaction`).
     julia --project=. create_radiant_endf_library.jl <library_name> <source_path> [<target_path>]
 
 # Argument(s)
-- `library_name` : name of the ENDF database directory to create under
-  `<target_path>/ENDF/` (e.g. `"TENDL2023"`).
+- `library_name` : name of the ENDF library, as later given to `set_library` (e.g.
+  `"TENDL2023"`, or `"ENDF/B-VIII.0"`, prepared in `<target_path>/ENDF/ENDFB-VIII.0/`).
 - `source_path` : directory to search (recursively) for ENDF-structured files.
 - `target_path` : optional data root in which the database is prepared, i.e. the
   directory that receives the `ENDF/` subdirectory. It is created if missing. Defaults
@@ -111,7 +112,7 @@ function organize_endf_library(library_name::String, source_path::String,
         end
     end
     println("Done: $(n_copied) file(s) copied, $(n_skipped) file(s) skipped, into ",
-            joinpath(target_path, "ENDF", library_name), ".")
+            joinpath(target_path, "ENDF", Radiant.endf_library_directory(library_name)), ".")
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
