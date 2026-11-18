@@ -7,7 +7,9 @@ MT=451 header (regardless of its extension); files without one are skipped.
 The target isotope and incident particle are read directly from that header
 (no reliance on the source filename), using Radiant's own ENDF line parser.
 Recognized files are copied (not modified) into
-`<target_path>/ENDF/<library_dir>/<particle_tag>/`, `<library_dir>` being the library name
+`<target_path>/ENDF/<library_dir>/<particle_tag>/`, `<library_dir>` being the directory of
+the same library already there, if any, whatever its spelling (`"TENDL-2019"` goes into an
+existing `TENDL2019/`: same letters and digits, case ignored), or else the library name
 without its slashes (`Radiant.endf_library_directory`), renamed to match Radiant's ENDF
 naming convention (`Radiant.endf_path_for_isotope`). Metastable-target evaluations
 (MT=451 LISO > 0, e.g. TENDL's `p-Au197m.tendl`) get their own name, with the suffix `m`
@@ -112,7 +114,7 @@ function organize_endf_library(library_name::String, source_path::String,
         end
     end
     println("Done: $(n_copied) file(s) copied, $(n_skipped) file(s) skipped, into ",
-            joinpath(target_path, "ENDF", Radiant.endf_library_directory(library_name)), ".")
+            joinpath(target_path, "ENDF", Radiant.endf_library_directory(library_name, target_path)), ".")
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__

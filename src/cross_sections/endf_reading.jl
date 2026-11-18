@@ -39,19 +39,52 @@ function ZAP(particle::Particle)::Union{Nothing,Int}
 end
 
 """
-    endf_library_directory(db_name::String)
+    endf_library_key(db_name::String)
 
-Gives the directory name of an ENDF database: its library name without the slashes, which
-cannot appear in a directory name (e.g. `"ENDF/B-VIII.0"` is kept in `ENDFB-VIII.0/`,
-`"TENDL2023"` in `TENDL2023/`).
+Gives the key that identifies an ENDF library whatever its spelling: its letters and digits
+only, in upper case. `"TENDL-2019"`, `"TENDL2019"` and `"tendl_2019"` share the key
+`"TENDL2019"`, `"ENDF/B-VIII.0"` and `"ENDFB-VIII.0"` the key `"ENDFBVIII0"`.
+
+# Input Argument(s)
+- `db_name::String` : ENDF library name, or the name of its directory.
+
+# Output Argument(s)
+- `key::String` : the library key.
+"""
+endf_library_key(db_name::String) = uppercase(filter(c -> isletter(c) || isdigit(c), db_name))
+
+"""
+    endf_library_directory(db_name::String, data_root::Union{Nothing,String}=nothing)
+
+Gives the directory name of an ENDF database under `<data_root>/ENDF/`. A directory already
+there whose name has the same `endf_library_key` as the library is the library's directory,
+so that spellings differing only in case, hyphens, dots, slashes, spaces or underscores
+(`"TENDL-2019"` and `"TENDL2019"`) share one database instead of creating a second one. If
+there is none, it is the library name without the slashes, which cannot appear in a
+directory name (e.g. `"ENDF/B-VIII.0"` is kept in `ENDFB-VIII.0/`, `"TENDL2023"` in
+`TENDL2023/`). Two directories with the same key are an error, to be resolved by merging
+them.
 
 # Input Argument(s)
 - `db_name::String` : ENDF library name, as given to `set_library`.
+- `data_root::Union{Nothing,String}` : root directory containing the `ENDF/` subdirectory
+  searched for an existing database; `nothing` (default) skips the search.
 
 # Output Argument(s)
 - `dir::String` : name of the database directory under `ENDF/`.
 """
-endf_library_directory(db_name::String) = replace(db_name, "/" => "")
+function endf_library_directory(db_name::String, data_root::Union{Nothing,String}=nothing)
+    default = replace(db_name, "/" => "")
+    isnothing(data_root) && return default
+    endf_root = joinpath(data_root, "ENDF")
+    isdir(endf_root) || return default
+    key = endf_library_key(db_name)
+    matches = [d for d in readdir(endf_root) if isdir(joinpath(endf_root, d)) && endf_library_key(d) == key]
+    isempty(matches) && return default
+    length(matches) == 1 && return matches[1]
+    error("The ENDF library '$(db_name)' matches several directories in $(endf_root): " *
+          join(matches, ", ") * ". Merge them into one.")
+end
 
 """
     endf_path_for_isotope(db_name::String,Z::Int,A::Int,particle::Particle;
@@ -87,7 +120,7 @@ function endf_path_for_isotope(db_name::String,Z::Int,A::Int,particle::Particle;
     symbol = atomic_symbol(Z)
     isomer = liso == 0 ? "" : liso == 1 ? "m" : "m$(liso)"
     filename = @sprintf("p_%03d-%s-%03d%s.endf", Z, symbol, A, isomer)
-    return joinpath(root, "ENDF", endf_library_directory(db_name), get_tag(particle), filename)
+    return joinpath(root, "ENDF", endf_library_directory(db_name, root), get_tag(particle), filename)
 end
 
 """
