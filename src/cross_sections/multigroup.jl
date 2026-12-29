@@ -31,7 +31,8 @@ Produce the multigroup macroscopic cross sections.
 - `Σsl::Array{Float64,3}`: Legendre moments of the differential cross section [in cm⁻¹].
 - `Σt::Vector{Float64}`: total cross sections [in cm⁻¹].
 - `Σa::Vector{Float64}`: absorption cross sections [in cm⁻¹].
-- `Σe::Vector{Float64}`: energy deposition cross sections [in MeV × cm⁻¹].
+- `Σe::Vector{Float64}`: energy deposition cross sections [in MeV × cm⁻¹], for nuclear
+  reactions by `set_deposition_mode`.
 - `Σc::Vector{Float64}`: charge deposition cross sections [in cm⁻¹].
 - `Sb::Vector{Float64}`: stopping power at boundaries [MeV × cm⁻¹].
 - `S::Vector{Float64}`: stopping power [MeV × cm⁻¹].
@@ -95,7 +96,9 @@ for gi in range(1,Ngi)
         # Scattering cross sections
         if type ∈ ["S","P"] && scattering_model != "FP"
             if interaction isa Elastic_Scattering
-                𝓕, 𝓕ₑ = feed_elastic_scattering(Z,atz,L,Ei,E_out,Ngf,interaction,gi,Ngi,particles,full_type,incoming_particle,scattered_particle,E_in,Ec,is_elastic,is_subshells,A,atpercentA)
+                𝓕, 𝓕ₑ = feed_elastic_scattering(Z,atz,L,Ei,E_out,Ngf,interaction,type,incoming_particle,Ec,A,atpercentA)
+            elseif interaction isa Nuclear_Reaction
+                𝓕, 𝓕ₑ = feed_nuclear_reaction(Z,atz,ωz,ρ,state_of_matter,L,Ei,E_out,Ngf,interaction,gi,Ngi,particles,full_type,incoming_particle,E_in,I_eff,A,atpercentA)
             else
                 𝓕, 𝓕ₑ = feed(Z,atz,L,Ei,E_out,Ngf,interaction,gi,Ngi,particles,full_type,incoming_particle,scattered_particle,E_in,Ec,is_elastic,is_subshells)
             end
@@ -109,14 +112,28 @@ for gi in range(1,Ngi)
         # Absorption and total cross sections
         if type ∈ ["S","A"] && scattering_model != "FP"
             Σtᵢ = 0.0
+            Σtₑᵢ = 0.0
             for i in range(1,Nz)
                 Ai = isnothing(A) ? nothing : A[i]
                 atpercentAi = isnothing(atpercentA) ? nothing : atpercentA[i]
-                Σtᵢ += w[ni]/2 * tcs_dispatch(interaction,Ei,Z[i],Ec,i,incoming_particle,E_in[end],E_out,Ai,atpercentAi) * atz[i] * N_density
+                σᵢ = w[ni]/2 * tcs_dispatch(interaction,Ei,Z[i],Ec,i,incoming_particle,E_in[end],E_out,Ai,atpercentAi) * atz[i] * N_density
+                Σtᵢ += σᵢ
+                if interaction isa Nuclear_Reaction
+                    Σtₑᵢ += σᵢ * nuclear_reaction_deposited_energy(interaction,Ei,Z[i],incoming_particle,Ai,atpercentAi)
+                else
+                    Σtₑᵢ += σᵢ * (Ei-ΔQ)
+                end
             end
-            if is_dirac Σtᵢ /= ΔEi end
+            if is_dirac Σtᵢ /= ΔEi; Σtₑᵢ /= ΔEi end
+            # Elastic scattering: tcs_dispatch gave the part below the last group; the rest
+            # are the moments of order zero of the feed functions
+            if interaction isa Elastic_Scattering
+                Σtᵢ_feed = w[ni]/2 * sum(𝓕[:,1]) * N_density
+                Σtᵢ += Σtᵢ_feed
+                Σtₑᵢ += Σtᵢ_feed * (Ei-ΔQ)
+            end
             Σt[gi] += Σtᵢ
-            Σtₑ[gi] += Σtᵢ * (Ei-ΔQ)
+            Σtₑ[gi] += Σtₑᵢ
             Σaᵢ = Σtᵢ - w[ni]/2 * sum(𝓕[:,1]) * N_density
             if Σaᵢ > 0
                 Σa[gi] += Σaᵢ
@@ -150,7 +167,9 @@ for gi in range(1,Ngi)
         end
     end
 
-    # Energy deposition cross sections
+    # Energy deposition cross sections. For a nuclear reaction Σtₑ holds the energy given to
+    # the products (Nuclear_Reaction deposition mode) and Σsₑ, from its "P" pass, the energy
+    # the equivalent protons carry, so that MT=5 leaves its heavy residuals (+ n, γ) locally.
     Σe[gi] = Σtₑ[gi] - sum(Σsₑ[gi,:]) + S[gi]
 
     # Charge deposition cross sections
