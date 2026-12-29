@@ -39,21 +39,74 @@ function ZAP(particle::Particle)::Union{Nothing,Int}
 end
 
 """
-    endf_path_for_isotope(db_name::String,Z::Int,A::Int,particle::Particle;
-    data_root::Union{Nothing,String}=nothing)
+    endf_library_key(db_name::String)
 
-Builds the ENDF file path for a target isotope in a Radiant ENDF database directory. All
-ENDF databases are kept under a common `ENDF/` subdirectory of the data root, with files
-for different incident particles further split into their own subdirectory, named after
-the particle tag.
+Gives the key that identifies an ENDF library whatever its spelling: its letters and digits
+only, in upper case. `"TENDL-2019"`, `"TENDL2019"` and `"tendl_2019"` share the key
+`"TENDL2019"`, `"ENDF/B-VIII.0"` and `"ENDFB-VIII.0"` the key `"ENDFBVIII0"`.
 
 # Input Argument(s)
-- `db_name::String` : ENDF database directory name.
+- `db_name::String` : ENDF library name, or the name of its directory.
+
+# Output Argument(s)
+- `key::String` : the library key.
+"""
+endf_library_key(db_name::String) = uppercase(filter(c -> isletter(c) || isdigit(c), db_name))
+
+"""
+    endf_library_directory(db_name::String, data_root::Union{Nothing,String}=nothing)
+
+Gives the directory name of an ENDF database under `<data_root>/ENDF/`. A directory already
+there whose name has the same `endf_library_key` as the library is the library's directory,
+so that spellings differing only in case, hyphens, dots, slashes, spaces or underscores
+(`"TENDL-2019"` and `"TENDL2019"`) share one database instead of creating a second one. If
+there is none, it is the library name without the slashes, which cannot appear in a
+directory name (e.g. `"ENDF/B-VIII.0"` is kept in `ENDFB-VIII.0/`, `"TENDL2023"` in
+`TENDL2023/`). Two directories with the same key are an error, to be resolved by merging
+them.
+
+# Input Argument(s)
+- `db_name::String` : ENDF library name, as given to `set_library`.
+- `data_root::Union{Nothing,String}` : root directory containing the `ENDF/` subdirectory
+  searched for an existing database; `nothing` (default) skips the search.
+
+# Output Argument(s)
+- `dir::String` : name of the database directory under `ENDF/`.
+"""
+function endf_library_directory(db_name::String, data_root::Union{Nothing,String}=nothing)
+    default = replace(db_name, "/" => "")
+    isnothing(data_root) && return default
+    endf_root = joinpath(data_root, "ENDF")
+    isdir(endf_root) || return default
+    key = endf_library_key(db_name)
+    matches = [d for d in readdir(endf_root) if isdir(joinpath(endf_root, d)) && endf_library_key(d) == key]
+    isempty(matches) && return default
+    length(matches) == 1 && return matches[1]
+    error("The ENDF library '$(db_name)' matches several directories in $(endf_root): " *
+          join(matches, ", ") * ". Merge them into one.")
+end
+
+"""
+    endf_path_for_isotope(db_name::String,Z::Int,A::Int,particle::Particle;
+    data_root::Union{Nothing,String}=nothing, liso::Int=0)
+
+Builds the ENDF file path for a target isotope in a Radiant ENDF database directory. All
+ENDF databases are kept under a common `ENDF/` subdirectory of the data root, in a
+directory named after the library without its slashes (`endf_library_directory`, e.g.
+`ENDF/ENDFB-VIII.0/` for `"ENDF/B-VIII.0"`), with files
+for different incident particles further split into their own subdirectory, named after
+the particle tag. A metastable target (MF=1 MT=451 LISO > 0) gets its own file, with the
+suffix `m` for the first isomeric state and `m2`, `m3`, ... for the higher ones (e.g.
+`p_079-Au-197m.endf`), so that it does not replace the ground state.
+
+# Input Argument(s)
+- `db_name::String` : ENDF library name, as given to `set_library` (e.g. `"ENDF/B-VIII.0"`).
 - `Z::Int` : target atomic number.
 - `A::Int` : target mass number.
 - `particle::Particle` : incident particle.
 - `data_root::Union{Nothing,String}` : optional root directory containing ENDF databases
   (the `ENDF/` subdirectory is appended to it).
+- `liso::Int` : isomeric state of the target, 0 (default) for the ground state.
 
 # Output Argument(s)
 - `path::String` : expected ENDF file path for isotope `(Z, A)`.
@@ -61,11 +114,13 @@ the particle tag.
 # Reference(s)
 - ENDF database file naming convention used by Radiant.
 """
-function endf_path_for_isotope(db_name::String,Z::Int,A::Int,particle::Particle; data_root::Union{Nothing,String}=nothing)
+function endf_path_for_isotope(db_name::String,Z::Int,A::Int,particle::Particle; data_root::Union{Nothing,String}=nothing, liso::Int=0)
+    liso >= 0 || error("The isomeric state LISO must be ≥ 0 (got $(liso)).")
     root = isnothing(data_root) ? normpath(joinpath(@__DIR__, "..", "..", "data")) : data_root
     symbol = atomic_symbol(Z)
-    filename = @sprintf("p_%03d-%s-%03d.endf", Z, symbol, A)
-    return joinpath(root, "ENDF", db_name, get_tag(particle), filename)
+    isomer = liso == 0 ? "" : liso == 1 ? "m" : "m$(liso)"
+    filename = @sprintf("p_%03d-%s-%03d%s.endf", Z, symbol, A, isomer)
+    return joinpath(root, "ENDF", endf_library_directory(db_name, root), get_tag(particle), filename)
 end
 
 """
@@ -261,7 +316,9 @@ end
 """
     parse_endf_line(line::AbstractString)
 
-Parses one ENDF-6 line into six data fields and the MAT/MF/MT/NS identifiers.
+Parses one ENDF-6 line into six data fields and the MAT/MF/MT/NS identifiers. The
+sequence number NS (columns 76-80) is optional, as in ENDF/B-VIII.0, whose lines end at
+column 75: a line of 75 columns or more is accepted, and a missing or blank NS is 0.
 
 # Input Argument(s)
 - `line::AbstractString` : ENDF-6 formatted line.
@@ -274,7 +331,7 @@ Parses one ENDF-6 line into six data fields and the MAT/MF/MT/NS identifiers.
 - ENDF-6 Formats Manual, record layout.
 """
 function parse_endf_line(line::AbstractString)
-    if length(line) < 80
+    if length(line) < 75
         error("Line too short to be ENDF-6: '$line'")
     end
 
@@ -284,7 +341,8 @@ function parse_endf_line(line::AbstractString)
     mat = parse(Int, strip(line[67:70]))
     mf = parse(Int, strip(line[71:72]))
     mt = parse(Int, strip(line[73:75]))
-    ns = parse(Int, strip(line[76:80]))
+    ns_str = length(line) >= 76 ? strip(line[76:min(80, end)]) : ""
+    ns = isempty(ns_str) ? 0 : parse(Int, ns_str)
 
     return (f1,f2,f3,f4,f5,f6, mat,mf,mt,ns)
 end
@@ -477,7 +535,7 @@ Finds the first line of an ENDF section with the requested MF and MT identifiers
 function find_section_start(lines::Vector{String}, mf_target::Int, mt_target::Int; start_i::Int=1)
     for i in start_i:length(lines)
         ln = lines[i]
-        if length(ln) < 80; continue; end
+        if length(ln) < 75; continue; end
         (_,_,_,_,_,_, _, mf, mt, _) = parse_endf_line(ln)
         if mf == mf_target && mt == mt_target
             return i
@@ -500,13 +558,41 @@ Finds the first line in an ENDF file with the requested MF identifier.
 """
 function find_first_mf(lines::Vector{String}, mf_target::Int)
     for (i,ln) in enumerate(lines)
-        if length(ln) < 80; continue; end
+        if length(ln) < 75; continue; end
         (_,_,_,_,_,_, _, mf, _, _) = parse_endf_line(ln)
         if mf == mf_target
             return i
         end
     end
     return nothing
+end
+
+"""
+    list_mf_mts(lines::Vector{String}, mf_target::Int)
+
+Lists the MT reaction numbers of the sections present under a requested MF file identifier.
+
+# Input Argument(s)
+- `lines::Vector{String}` : ENDF file lines.
+- `mf_target::Int` : requested MF number.
+
+# Output Argument(s)
+- `mts::Vector{Int}` : sorted MT numbers found under `mf_target`, excluding the MT=0
+  section terminators.
+
+# Reference(s)
+- ENDF-6 Formats Manual, MF/MT tape organization.
+"""
+function list_mf_mts(lines::Vector{String}, mf_target::Int)
+    mts = Set{Int}()
+    for ln in lines
+        if length(ln) < 75; continue; end
+        (_,_,_,_,_,_, _, mf, mt, _) = parse_endf_line(ln)
+        if mf == mf_target && mt != 0
+            push!(mts, mt)
+        end
+    end
+    return sort!(collect(mts))
 end
 
 # =============================================================================
@@ -565,89 +651,328 @@ function parse_law5_section(lines::Vector{String}, i::Int)
 end
 
 """
-    parse_product_subsection(lines::Vector{String}, i::Int, ZA::Float64, AWR::Float64)
+    parse_law1_section(lines::Vector{String}, i::Int)
 
-Parses one ENDF MF=6 product subsection, including its product TAB1 record. LAW=5
-subsections are fully parsed; unsupported LAW values return only the product header and
-yield/interpolation metadata, leaving any LAW-specific records unread.
+Parses an ENDF MF=6 LAW=1 continuum energy-angle distribution section. The TAB2 header of
+a LAW=1 section is `[0.0, 0.0, LANG, LEP, NR, NE]`, so its first integer is the
+representation flag LANG and its second the interpolation law LEP of the secondary energy
+(1: histogram, 2: linear-linear). The outgoing energies and the spectrum integrated over
+the angles are stored whatever the representation, since they occupy the same two slots of
+a LIST entry for every LANG; the precompound fraction is stored for LANG=2 (Kalbach-Mann)
+only, the other representations carrying their angular information differently.
+
+Each incident energy is one LIST record of NEP outgoing points, the first ND of which are
+discrete lines: their first slot is the energy of the line, a photon line from the decay of
+a residual level in practice, and their second its probability per emitted product rather
+than a density. They are stored apart from the continuum, which follows them. The TENDL
+photon spectra are mostly made of such lines.
+
+# Input Argument(s)
+- `lines::Vector{String}` : ENDF file lines.
+- `i::Int` : index of the LAW=1 TAB2 header.
+
+# Output Argument(s)
+- `(LANG, LEP, E_in, NBT_Ei, INT_Ei, E_out, f, r, lines_E, lines_p, i_next)::Tuple` :
+  representation flag, interpolation law of the secondary energy, incident-energy grid [eV],
+  interpolation metadata for E_in, per-incident-energy outgoing energy grids of the
+  continuum [eV], probability-density arrays [eV⁻¹], precompound-fraction arrays (empty
+  unless LANG=2), energies [eV] and probabilities of the discrete lines (empty when there is
+  none), and next unread line index.
+
+# Reference(s)
+- ENDF-6 Formats Manual, MF=6, LAW=1 continuum distributions, LANG=2 Kalbach-Mann.
+"""
+function parse_law1_section(lines::Vector{String}, i::Int)
+    (C1, C2, LANG, LEP, NR, NE, NBT_Ei, INT_Ei, mat, mf, mt, ns, i, _) = read_TAB2(lines, i)
+
+    E_in_vec   = Float64[]
+    E_out_vec  = Vector{Vector{Float64}}()
+    f_vec      = Vector{Vector{Float64}}()
+    r_vec      = Vector{Vector{Float64}}()
+    lines_E    = Vector{Vector{Float64}}()
+    lines_p    = Vector{Vector{Float64}}()
+
+    for _ in 1:NE
+        (C1l, Ein, ND, NA, NW, NEP, payload, mat2, mf2, mt2, ns2, i, _) = read_LIST(lines, i)
+        push!(E_in_vec, Ein)
+
+        # Whatever the representation, a LIST entry opens with the outgoing energy followed
+        # by the spectrum integrated over the angles: the Kalbach f for LANG=2, the Legendre
+        # coefficient b₀ for LANG=1, the first tabulated value for LANG=11 to 15. What comes
+        # after is the angular information, of which only the Kalbach precompound fraction r
+        # is read.
+        stride  = 2 + max(NA, 0)
+        E_out_j = Float64[]
+        f_j     = Float64[]
+        r_j     = Float64[]
+        lE_j    = Float64[]
+        lp_j    = Float64[]
+        for j in 1:NEP
+            base = (j - 1) * stride + 1
+            if j <= ND
+                push!(lE_j, payload[base])
+                push!(lp_j, payload[base + 1])
+                continue
+            end
+            push!(E_out_j, payload[base])
+            push!(f_j,     payload[base + 1])
+            # An isotropic product carries no angular parameter at all, NA = 0.
+            (LANG == 2 && NA >= 1) && push!(r_j, payload[base + 2])
+        end
+        push!(E_out_vec, E_out_j)
+        push!(f_vec,     f_j)
+        push!(r_vec,     r_j)
+        push!(lines_E,   lE_j)
+        push!(lines_p,   lp_j)
+    end
+
+    return LANG, LEP, E_in_vec, NBT_Ei, INT_Ei, E_out_vec, f_vec, r_vec, lines_E, lines_p, i
+end
+
+"""
+    parse_law7_section(lines::Vector{String}, i::Int)
+
+Parses an ENDF MF=6 LAW=7 laboratory angle-energy distribution section. For each incident
+energy E it gives a set of laboratory cosines μ, and for each cosine a TAB1 record of the
+double-differential distribution f(μ,E′) over the outgoing energy, with its own
+interpolation law, so that ∫∫f dμ dE′ = 1. JENDL-5 gives every light product of its
+lumped reaction and of its fission in this form (n, p, d, t, ³He, α).
+
+# Input Argument(s)
+- `lines::Vector{String}` : ENDF file lines.
+- `i::Int` : index of the LAW=7 TAB2 header.
+
+# Output Argument(s)
+- `(E_in, NBT_Ei, INT_Ei, mu, E_out, f, NBT_Ep, INT_Ep, i_next)::Tuple` : incident-energy
+  grid [eV] and its interpolation metadata; per incident energy, the cosines, and per cosine
+  the outgoing energies [eV], the distribution [eV⁻¹] and the interpolation metadata of
+  that TAB1; next unread line index.
+
+# Reference(s)
+- ENDF-6 Formats Manual, MF=6, LAW=7 laboratory angle-energy law.
+"""
+function parse_law7_section(lines::Vector{String}, i::Int)
+    (_, _, _, _, _, NE, NBT_Ei, INT_Ei, _, _, _, _, i, _) = read_TAB2(lines, i)
+
+    E_in_vec = Float64[]
+    mu_vec   = Vector{Vector{Float64}}()
+    Eout_vec = Vector{Vector{Vector{Float64}}}()
+    f_vec    = Vector{Vector{Vector{Float64}}}()
+    NBT_vec  = Vector{Vector{Vector{Int}}}()
+    INT_vec  = Vector{Vector{Vector{Int}}}()
+
+    for _ in 1:NE
+        (_, Ein, _, _, _, NMU, _, _, _, _, _, _, i, _) = read_TAB2(lines, i)
+        push!(E_in_vec, Ein)
+        mu_j = Float64[]; Eo_j = Vector{Vector{Float64}}(); f_j = Vector{Vector{Float64}}()
+        NBT_j = Vector{Vector{Int}}(); INT_j = Vector{Vector{Int}}()
+        for _ in 1:NMU
+            (_, mu, _, _, _, _, NBTp, INTp, Ep, fp, _, _, _, _, i, _) = read_TAB1(lines, i)
+            push!(mu_j, mu); push!(Eo_j, Ep); push!(f_j, fp)
+            push!(NBT_j, NBTp); push!(INT_j, INTp)
+        end
+        push!(mu_vec, mu_j); push!(Eout_vec, Eo_j); push!(f_vec, f_j)
+        push!(NBT_vec, NBT_j); push!(INT_vec, INT_j)
+    end
+
+    return E_in_vec, NBT_Ei, INT_Ei, mu_vec, Eout_vec, f_vec, NBT_vec, INT_vec, i
+end
+
+"""
+    parse_law2_section(lines::Vector{String}, i::Int)
+
+Parses an ENDF MF=6 LAW=2 discrete two-body kinematics section. The angular distribution
+at each incident energy is stored as the raw LIST payload (Legendre coefficients or
+tabulated cosines, depending on LANG).
+
+# Input Argument(s)
+- `lines::Vector{String}` : ENDF file lines.
+- `i::Int` : index of the LAW=2 TAB2 header.
+
+# Output Argument(s)
+- `(E_in, NBT_Ei, INT_Ei, B, LANG, i_next)::Tuple` : incident-energy grid [eV],
+  interpolation metadata, per-energy angular-distribution payload arrays, their
+  representation (0 Legendre coefficients a₁, a₂, ...; 12 or 14 tabulated pairs (μ, p)),
+  and next unread line index.
+
+# Reference(s)
+- ENDF-6 Formats Manual, MF=6, LAW=2 discrete two-body kinematics.
+"""
+function parse_law2_section(lines::Vector{String}, i::Int)
+    (C1, C2, L1, L2, NR, NE, NBT_Ei, INT_Ei, mat, mf, mt, ns, i, _) = read_TAB2(lines, i)
+
+    E_in_vec = Float64[]
+    B_vec    = Vector{Vector{Float64}}()
+    LANG_vec = Int[]
+
+    for _ in 1:NE
+        (C1l, Ein, LANG, L2l, NW, NL, payload, mat2, mf2, mt2, ns2, i, _) = read_LIST(lines, i)
+        push!(E_in_vec, Ein)
+        push!(B_vec,    copy(payload))
+        push!(LANG_vec, LANG)
+    end
+
+    return E_in_vec, NBT_Ei, INT_Ei, B_vec, LANG_vec, i
+end
+
+"""
+    parse_product_subsection(lines::Vector{String}, i::Int, ZA::Float64, AWR::Float64,
+    LCT::Int=0)
+
+Parses one ENDF MF=6 product subsection, including its product TAB1 record, whose
+interpolation law is kept with the yield (JENDL gives histogram yields, INT=1). LAW=1
+(continuum energy-angle, including Kalbach-Mann LANG=2, with its discrete lines), LAW=2
+(discrete two-body), LAW=5 (charged-particle elastic) and LAW=7 (laboratory angle-energy)
+subsections are fully parsed and returned. LAW=0, 3, and 4 carry no additional records
+after the TAB1. LAW=6 keeps its single CONT record. Any other LAW is skipped generically by
+reading the TAB2 header and NE LIST records.
 
 # Input Argument(s)
 - `lines::Vector{String}` : ENDF file lines.
 - `i::Int` : index of the product TAB1 record.
 - `ZA::Float64` : target ZA value from the MF=6 section header.
 - `AWR::Float64` : target atomic-weight ratio from the MF=6 section header.
+- `LCT::Int` : reference frame of the section, from its header (1 laboratory, 2 centre of
+  mass, 3 and 4 centre of mass for the products of mass number up to 4).
 
 # Output Argument(s)
-- `(product, i_next)::Tuple` : product NamedTuple and the next unread line index. For
-  unsupported LAW values, `i_next` points immediately after the product TAB1 record.
+- `(product, i_next)::Tuple` : product NamedTuple and the next unread line index.
 
 # Reference(s)
 - ENDF-6 Formats Manual, MF=6 product subsections.
 """
-function parse_product_subsection(lines::Vector{String}, i::Int, ZA::Float64, AWR::Float64)
+function parse_product_subsection(lines::Vector{String}, i::Int, ZA::Float64, AWR::Float64,
+                                  LCT::Int=0)
     # Read product TAB1
     (ZAP,AWP,LIP,LAW,NR,NP,NBT,INT,Eint,yi, _, _, _, _, i, _) = read_TAB1(lines, i)
 
-    mupni_tables = Dict{Float64, Tuple{Vector{Float64}, Vector{Float64}}}()
+    # LAW=5 fields (elastic charged-particle)
+    mupni_tables  = Dict{Float64, Tuple{Vector{Float64}, Vector{Float64}}}()
     ba_tables_ltp1 = Dict{Float64, Tuple{Int, Vector{Float64}, Vector{ComplexF64}}}()
-    c_tables_ltp2 = Dict{Float64, Tuple{Int, Vector{Float64}}}()
-    SPI_seen = nothing
+    c_tables_ltp2  = Dict{Float64, Tuple{Int, Vector{Float64}}}()
+    SPI_seen  = nothing
     LIDP_seen = nothing
-    LTP_seen = nothing
-    NBT_seen = Int[]
-    INT_seen = Int[]
+    LTP_seen  = nothing
+    NBT_seen  = Int[]
+    INT_seen  = Int[]
 
-    # Handle LAW-specific structure
-    if LAW == 5
-        (SPI_seen, LIDP_seen, LTP_seen, mupni_tables, ba_tables_ltp1, c_tables_ltp2, NBT_seen, INT_seen, i) =
+    # LAW=1 Kalbach-Mann fields
+    law1_LANG    = nothing
+    law1_LEP     = nothing
+    law1_E_in    = nothing
+    law1_NBT_Ei  = nothing
+    law1_INT_Ei  = nothing
+    law1_E_out   = nothing
+    law1_f       = nothing
+    law1_r       = nothing
+
+    # LAW=1 discrete lines
+    law1_lines_E = nothing
+    law1_lines_p = nothing
+
+    # LAW=2 discrete two-body fields
+    law2_E_in   = nothing
+    law2_NBT_Ei = nothing
+    law2_INT_Ei = nothing
+    law2_B      = nothing
+    law2_LANG   = nothing
+
+    # LAW=6 phase-space parameters (APSX, NPSX)
+    law6_APSX = nothing
+    law6_NPSX = nothing
+
+    # LAW=7 laboratory angle-energy fields
+    law7_E_in   = nothing
+    law7_NBT_Ei = nothing
+    law7_INT_Ei = nothing
+    law7_mu     = nothing
+    law7_E_out  = nothing
+    law7_f      = nothing
+    law7_NBT_Ep = nothing
+    law7_INT_Ep = nothing
+
+    if LAW == 0 || LAW == 3 || LAW == 4
+        # No distribution records after TAB1
+    elseif LAW == 1
+        (law1_LANG, law1_LEP, law1_E_in, law1_NBT_Ei, law1_INT_Ei,
+         law1_E_out, law1_f, law1_r, law1_lines_E, law1_lines_p, i) = parse_law1_section(lines, i)
+    elseif LAW == 2
+        (law2_E_in, law2_NBT_Ei, law2_INT_Ei, law2_B, law2_LANG, i) = parse_law2_section(lines, i)
+    elseif LAW == 5
+        (SPI_seen, LIDP_seen, LTP_seen,
+         mupni_tables, ba_tables_ltp1, c_tables_ltp2, NBT_seen, INT_seen, i) =
             parse_law5_section(lines, i)
+    elseif LAW == 6
+        # Single CONT record (phase-space distribution parameters)
+        (law6_APSX, _, _, _, _, law6_NPSX, _, _, _, _, i, _) = read_CONT(lines, i)
+    elseif LAW == 7
+        (law7_E_in, law7_NBT_Ei, law7_INT_Ei, law7_mu, law7_E_out, law7_f,
+         law7_NBT_Ep, law7_INT_Ep, i) = parse_law7_section(lines, i)
+    else
+        # Generic skip: TAB2 header + NE LIST records
+        (_, _, _, _, _, NE_skip, _, _, _, _, _, _, i, _) = read_TAB2(lines, i)
+        for _ in 1:NE_skip
+            (_, _, _, _, _, _, _, _, _, _, _, i, _) = read_LIST(lines, i)
+        end
     end
 
-    return (ZAP=ZAP, AWP=AWP, LIP=LIP, LAW=LAW, Eint=Eint, yi=yi,
+    return (ZAP=ZAP, AWP=AWP, LIP=LIP, LAW=LAW, Eint=Eint, yi=yi, yi_NBT=NBT, yi_INT=INT,
+            LCT=LCT,
             mupni_tables=mupni_tables, ba_tables_ltp1=ba_tables_ltp1, c_tables_ltp2=c_tables_ltp2,
             SPI=SPI_seen, LIDP=LIDP_seen, LTP=LTP_seen,
             mf6_nbt=NBT_seen, mf6_int=INT_seen,
+            law1_LANG=law1_LANG, law1_LEP=law1_LEP,
+            law1_E_in=law1_E_in, law1_NBT_Ei=law1_NBT_Ei,
+            law1_INT_Ei=law1_INT_Ei, law1_E_out=law1_E_out, law1_f=law1_f, law1_r=law1_r,
+            law1_lines_E=law1_lines_E, law1_lines_p=law1_lines_p,
+            law2_E_in=law2_E_in, law2_NBT_Ei=law2_NBT_Ei, law2_INT_Ei=law2_INT_Ei,
+            law2_B=law2_B, law2_LANG=law2_LANG,
+            law6_APSX=law6_APSX, law6_NPSX=law6_NPSX,
+            law7_E_in=law7_E_in, law7_NBT_Ei=law7_NBT_Ei, law7_INT_Ei=law7_INT_Ei,
+            law7_mu=law7_mu, law7_E_out=law7_E_out, law7_f=law7_f,
+            law7_NBT_Ep=law7_NBT_Ep, law7_INT_Ep=law7_INT_Ep,
             ZA=ZA, AWR=AWR), i
 end
 
 """
-    read_mf3_mt(lines::Vector{String}, mt::Int)
+    read_mf3_mt(lines::Vector{String}, mt::Int; source::AbstractString="ENDF data")
 
 Reads an ENDF MF=3 cross-section table for a requested MT reaction.
 
 # Input Argument(s)
 - `lines::Vector{String}` : ENDF file lines.
 - `mt::Int` : requested MT reaction number.
+- `source::AbstractString="ENDF data"` : source label used in error messages.
 
 # Output Argument(s)
-- `data::Tuple` : target `ZA`, `AWR`, energy grid, cross-section values, and TAB1
-  interpolation metadata.
+- `data::Tuple` : target `ZA`, `AWR`, energy grid, cross-section values, TAB1
+  interpolation metadata, the mass-difference Q-value `QM` of the reaction [eV], and its
+  reaction Q-value `QI` [eV] (the Q-value of the level for a discrete channel).
 
 # Reference(s)
 - ENDF-6 Formats Manual, MF=3 reaction cross sections.
 """
-function read_mf3_mt(lines::Vector{String}, mt::Int)
+function read_mf3_mt(lines::Vector{String}, mt::Int; source::AbstractString="ENDF data")
     i_mf3 = find_first_mf(lines, 3)
-    i_mf3 === nothing && error("MF=3 not found.")
+    i_mf3 === nothing && error("MF=3 not found in $(source).")
 
     i0 = find_section_start(lines, 3, mt; start_i=i_mf3)
-    i0 === nothing && error("MF=3 MT=$mt not found.")
+    i0 === nothing && error("MF=3 MT=$mt not found in $(source).")
 
     (ZA,AWR,JP,LCT,NK,zero, mat,mf,mt_check,ns, i, _) = read_CONT(lines, i0)
     validate_section_ids(mat, mf, mt_check, mat, 3, mt, "MF=3 HEAD")
-    (C1,C2,L1,L2,NR,NP,NBT,INT,E,S, mat2,mf2,mt2,ns2, j, _) = read_TAB1(lines, i)
+    (QM,QI,L1,L2,NR,NP,NBT,INT,E,S, mat2,mf2,mt2,ns2, j, _) = read_TAB1(lines, i)
     validate_section_ids(mat2, mf2, mt2, mat, 3, mt, "MF=3 TAB1")
 
-    return (ZA, AWR, E, S, NBT, INT)
+    return (ZA, AWR, E, S, NBT, INT, QM, QI)
 end
 
 """
     read_mf6_mt(lines::Vector{String}, mt::Int; source::AbstractString="ENDF data")
 
-Reads ENDF MF=6 product energy-angle distributions for a requested MT reaction. LAW=5
-products are parsed fully; a final unsupported product is allowed as a header-only recoil
-or residual product, while unsupported non-final products throw an error because their
-record length is not known here.
+Reads ENDF MF=6 product energy-angle distributions for a requested MT reaction, every
+product with its yield, its interpolation law and the reference frame of the section
+(`LCT`). LAW=1, 2, 5, 6 and 7 bodies are parsed; LAW=0, 3 and 4 have none.
 
 # Input Argument(s)
 - `lines::Vector{String}` : ENDF file lines.
@@ -673,11 +998,8 @@ function read_mf6_mt(lines::Vector{String}, mt::Int; source::AbstractString="END
     validate_section_ids(mat, mf, mt_check, mat, 6, mt, "MF=6 HEAD")
 
     products = NamedTuple[]
-    for kprod in 1:NK
-        prod, i = parse_product_subsection(lines, i, ZA, AWR)
-        if prod.LAW != 5 && kprod != NK
-            error("Unsupported MF=6 product LAW=$(prod.LAW) before the final product; cannot skip LAW-specific data safely.")
-        end
+    for _ in 1:NK
+        prod, i = parse_product_subsection(lines, i, ZA, AWR, LCT)
         push!(products, prod)
     end
 

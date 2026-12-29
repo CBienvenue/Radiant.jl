@@ -75,9 +75,10 @@ function get_types(interaction::Interaction,particle_in::Type,particle_out::Type
 end
 
 """
-    get_mass_energy_variation(interaction::Interaction,type::String="")
+    get_mass_energy_variation(interaction::Interaction,type::String,is_production::Bool)
 
-Get the mass energy variation in the interaction.
+Get the mass energy variation in the interaction. A nuclear reaction gives none here: the
+energy it leaves follows its deposition mode, through `nuclear_reaction_deposited_energy`.
 
 # Input Argument(s)
 - `interaction::Interaction` : interaction.
@@ -85,7 +86,7 @@ Get the mass energy variation in the interaction.
 - `is_production::Bool` : is the mass energy variation comes from production interaction.
 
 # Output Argument(s)
-- `ΔQ::Float64` : types of interaction.
+- `ΔQ::Float64` : mass energy variation [in mₑc²].
 
 """
 function get_mass_energy_variation(interaction::Interaction,type::String,is_production::Bool)
@@ -204,6 +205,8 @@ function in_distribution_dispatch(interaction::Interaction)
         return in_distribution(interaction)
     elseif itype == Inelastic_Collision
         return in_distribution(interaction)
+    elseif itype == Nuclear_Reaction
+        return in_distribution(interaction)
     elseif itype == Pair_Production
         return in_distribution(interaction)
     elseif itype == Photoelectric
@@ -281,7 +284,7 @@ Gives the integration energy bounds for the outgoing particle.
 - `isSkip::Bool` : define if the integration is skipped or not.
 
 """
-function bounds_dispatch(interaction::Interaction,Ef⁻::Float64,Ef⁺::Float64,Ei::Float64,gi::Int64,gf::Int64,type::String,Ui::Float64,Ec::Float64,particle::Particle,A_target::Union{Nothing,Float64}=nothing)
+function bounds_dispatch(interaction::Interaction,Ef⁻::Float64,Ef⁺::Float64,Ei::Float64,gi::Int64,gf::Int64,type::String,Ui::Float64,Ec::Float64,particle::Particle)
     itype = typeof(interaction)
     if itype == Annihilation
         return bounds(interaction,Ef⁻,Ef⁺,Ei,type)
@@ -291,8 +294,6 @@ function bounds_dispatch(interaction::Interaction,Ef⁻::Float64,Ef⁺::Float64,
         return bounds(interaction,Ef⁻,Ef⁺,Ei,type)
     elseif itype == Elastic_Collision
         return bounds(interaction,Ef⁻,Ef⁺,gi,gf)
-    elseif itype == Elastic_Scattering
-        return bounds(interaction,Ef⁻,Ef⁺,Ei,type,Ec,particle,A_target)
     elseif itype == Inelastic_Collision
         return bounds(interaction,Ef⁻,Ef⁺,Ei,type,Ec,Ui,particle)
     elseif itype == Pair_Production
@@ -341,7 +342,7 @@ Gives the Legendre moments of the scattering cross-sections.
 - `σl::Vector{Float64}` : Legendre moments of the scattering cross-sections.
 
 """
-function dcs_dispatch(interaction::Interaction,L::Int64,Ei::Float64,Ef::Float64,Z::Int64,scattered_particle::Particle,type::String,iz::Int64,particles::Vector{Particle},Ein::Vector{Float64},Ef⁻::Float64,Ef⁺::Float64,δi::Int64,Ui::Float64,Zi::Real,Ti::Float64,ri::Float64,Ec::Float64,incoming_particle::Particle,A::Int64=0)
+function dcs_dispatch(interaction::Interaction,L::Int64,Ei::Float64,Ef::Float64,Z::Int64,scattered_particle::Particle,type::String,iz::Int64,particles::Vector{Particle},Ein::Vector{Float64},Ef⁻::Float64,Ef⁺::Float64,δi::Int64,Ui::Float64,Zi::Real,Ti::Float64,ri::Float64,Ec::Float64,incoming_particle::Particle)
     itype = typeof(interaction)
     if itype == Annihilation
         return dcs(interaction,L,Ei,Ef,type,Z,Ein,Ec)
@@ -351,8 +352,6 @@ function dcs_dispatch(interaction::Interaction,L::Int64,Ei::Float64,Ef::Float64,
         return dcs(interaction,L,Ei,Ef,type,Z,iz,δi,scattered_particle)
     elseif itype == Elastic_Collision
         return dcs(interaction,L,Ei,Z,incoming_particle,Ein[end])
-    elseif itype == Elastic_Scattering
-        return dcs(interaction,Z,A,L,Ei,Ef⁻,Ef⁺,type,incoming_particle)
     elseif itype == Inelastic_Collision
         return dcs(interaction,Z,L,Ei,Ef,type,incoming_particle,δi,Ui,Zi,Ti,ri)
     elseif itype == Pair_Production
@@ -383,10 +382,14 @@ Gives the total cross-section.
 - `particle::Particle` : incoming particle.
 - `Ecutoff::Float64` : cutoff energy.
 - `Eout::Vector{Float64}` : outgoing energy boundaries.
+- `A::Union{Nothing,Vector{Int64}}` : isotope mass numbers of the element.
+- `atpercentA::Union{Nothing,Vector{Float64}}` : isotope atomic fractions.
 - `type::String` : type of interaction.
 
 # Output Argument(s)
-- `σt::Float64` : total cross-section.
+- `σt::Float64` : total cross-section; for elastic scattering, only its part below the
+  last outgoing group, the multigroup calculation adding the moments of order zero of the
+  feed functions.
 
 """
 function tcs_dispatch(interaction::Interaction,Ei::Float64,Z::Int64,Ec::Float64,iz::Int64,particle::Particle,Ecutoff::Float64,Eout::Vector{Float64},A::Union{Nothing,Vector{Int64}}=nothing,atpercentA::Union{Nothing,Vector{Float64}}=nothing)
@@ -400,9 +403,11 @@ function tcs_dispatch(interaction::Interaction,Ei::Float64,Z::Int64,Ec::Float64,
     elseif itype == Elastic_Collision
         return tcs(interaction,Ei,Z,particle,Ecutoff)
     elseif itype == Elastic_Scattering
-        return tcs(interaction,Ei,Ec,particle,Z; A=A, atpercentA=atpercentA)
+        return tcs(interaction,Ei,Ec,particle,Z; A=A, atpercentA=atpercentA, Eout=Eout)
     elseif itype == Inelastic_Collision
         return tcs(interaction,Ei,Ec,particle,Z)
+    elseif itype == Nuclear_Reaction
+        return tcs(interaction,Ei,particle,Z; A=A, atpercentA=atpercentA)
     elseif itype == Pair_Production
         return tcs(interaction,Ei,Z,Eout)
     elseif itype == Photoelectric
@@ -524,7 +529,8 @@ function mt_dispatch(interaction::Interaction,Z::Int64,Ei::Float64,Ec::Float64,p
 end
 
 """
-    initialize_dispatch(interaction::Interaction, particles, isotopes::Vector{Tuple{Int,Int}})
+    initialize_dispatch(interaction::Interaction, particles, isotopes::Vector{Tuple{Int,Int}};
+    energy_boundaries::Union{Nothing,Vector{Vector{Float64}}}=nothing)
 
 Initializes interaction-specific data needed before multigroup cross-section generation.
 Elastic scattering initializes its ENDF database; other interactions perform no initialization.
@@ -533,13 +539,19 @@ Elastic scattering initializes its ENDF database; other interactions perform no 
 - `interaction::Interaction` : interaction structure.
 - `particles` : particle objects used in the simulation.
 - `isotopes::Vector{Tuple{Int,Int}}` : target isotope pairs required by initialized interactions.
+- `energy_boundaries::Union{Nothing,Vector{Vector{Float64}}}` : energy group boundaries of
+  each particle [MeV], in the same order as `particles`, used to check the energy range
+  covered by the tabulated data.
 
 # Output Argument(s)
 N/A
 """
-function initialize_dispatch(interaction::Interaction, particles, isotopes::Vector{Tuple{Int,Int}})
+function initialize_dispatch(interaction::Interaction, particles, isotopes::Vector{Tuple{Int,Int}};
+    energy_boundaries::Union{Nothing,Vector{Vector{Float64}}}=nothing)
     if interaction isa Elastic_Scattering
         initialize(interaction, particles, isotopes)
+    elseif interaction isa Nuclear_Reaction
+        initialize(interaction, particles, isotopes; energy_boundaries=energy_boundaries)
     end
     return nothing
 end
